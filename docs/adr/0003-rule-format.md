@@ -107,7 +107,9 @@ Loading is strict by construction:
 * The top-level `version` is required. Unknown versions are rejected.
 * Unknown keys and duplicate keys are errors.
 * One document per file. Anchors, aliases, merge keys and explicit tags are rejected, which removes alias-expansion attacks and keeps every file self-contained. Files have a size limit.
-* Every file is validated against a published JSON Schema (`rules/schema.json`), then checked semantically: every kind is declared, every sink kind has a rule, identifiers are unique.
+* The Go loader is the authority: strict typed decoding followed by semantic checks. Every kind is declared, every sink kind has a rule, identifiers are unique, required fields are present, names contain no control characters, and integers are written in plain decimal.
+* The format has no boolean fields. Options are named values (`unknown-receiver: match`), which sidesteps YAML's coercion of `yes`, `no` and `on`.
+* A JSON Schema (`rules/schema.json`) is published for editors and CI. A test runs the schema and the loader over the same fixtures and fails if their verdicts differ.
 * Every error is reported as `file:line:column`. `sink-php rules validate` runs the same checks in CI.
 
 Deliberately not expressible in version 1, each one a known source of false positives or false negatives recorded in the limitations:
@@ -186,7 +188,20 @@ We rejected "Annotated PHP stubs" because it requires parsing PHP docblocks and 
 
 ## More Information
 
-The YAML library is an implementation detail behind the rules adapter and can change without superseding this decision. The requirements it must meet are the strict-loading rules above.
+The loader is built on `go.yaml.in/yaml/v4`, pinned to an exact version, behind the rules adapter. The library can change without superseding this decision; the strict-loading rules above are the contract.
+
+Neither library evaluated enforces those rules through its strict option alone. Both honour anchors, aliases, merge keys and explicit tags, to the point that a `!!binary` tag base64-decodes into a string field. The loader therefore composes each file into a node tree, rejects every forbidden construct with its position, and only then decodes with unknown fields disallowed. It keeps the tree to position semantic errors.
+
+With that loader in front, both libraries rejected every required case with a line and column. They differ in what hostile input does before the checks run. Measured on 2026-12-14:
+
+| Input | `go.yaml.in/yaml/v4` v4.0.0 | `github.com/goccy/go-yaml` v1.19.2 |
+| --- | --- | --- |
+| Fuzzing the strict decode for 60 seconds | No findings in 7.3 million executions | Nil-pointer panic after 3 seconds, on the 9-byte input `sinks: ! ` |
+| A 60 kB file nested 30,000 levels deep | Rejected with a position, under 20 MiB | Parser exceeded 900 MiB |
+| An alias bomb decoded into a generic value | Rejected as excessive aliasing | Accepted, as 1.1 billion leaves by shared reference |
+| `1.10` and `010` decoded into a string field | Preserved | Rewritten to `1.1` and `8` |
+
+Version 4.0.0 of the chosen library was six weeks old at the time, which is why it is pinned exactly and why the loader's fuzz target stays in CI.
 
 Formats studied:
 
