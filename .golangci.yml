@@ -1,0 +1,51 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - depguard
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - revive
+    - unconvert
+    - unparam
+  settings:
+    depguard:
+      rules:
+        # docs/adr/0001-php-parser.md: tree-sitter objects hold C memory, so
+        # only the frontend package may touch the bindings.
+        tree-sitter:
+          files:
+            - "!**/internal/adapters/phpfrontend/**"
+          deny:
+            - pkg: github.com/tree-sitter
+              desc: only internal/adapters/phpfrontend may import tree-sitter (ADR-0001)
+        # Hexagonal layering: the domain and the use cases do not know the adapters.
+        core:
+          files:
+            - "**/internal/domain/**"
+            - "**/internal/app/**"
+            - "!$test"
+          deny:
+            - pkg: github.com/santyxswc/sink-php/internal/adapters
+              desc: domain and app must not depend on adapters
+            - pkg: github.com/spf13/cobra
+              desc: the command line belongs in cmd
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/santyxswc/sink-php
