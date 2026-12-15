@@ -119,7 +119,7 @@ func (s Sources) Read(path string) ([]byte, error) {
 	if err != nil {
 		return nil, errors.New(reason(err))
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }() // read-only: nothing to lose on a failed close
 
 	// The file can grow between Lstat and here, so the limit is enforced
 	// again while reading.

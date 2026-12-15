@@ -148,7 +148,7 @@ func writeReport(reporter app.Reporter, result app.Result, output string, stdout
 		return err
 	}
 	if err := reporter.Report(f, result); err != nil {
-		f.Close()
+		_ = f.Close() // the report error is the one worth returning
 		return err
 	}
 	return f.Close()

@@ -11,6 +11,7 @@ package domain
 // Level is the default severity level of a rule, using the SARIF names.
 type Level string
 
+// Levels a rule can have by default.
 const (
 	LevelError   Level = "error"
 	LevelWarning Level = "warning"

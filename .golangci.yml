@@ -13,6 +13,13 @@ linters:
     - unconvert
     - unparam
   settings:
+    errcheck:
+      # Reports are written through a bufio.Writer, which keeps the first
+      # error and returns it from Flush; Flush is always checked.
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
     depguard:
       rules:
         # docs/adr/0001-php-parser.md: tree-sitter objects hold C memory, so
