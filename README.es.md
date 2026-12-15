@@ -6,7 +6,23 @@ Análisis de taint interprocedimental para PHP y Laravel, distribuido como un ú
 
 El nombre viene del análisis de taint: un *sink* (sumidero) es la función peligrosa a la que nunca debe llegar un dato no confiable.
 
-> **Estado: pre-alfa.** El diseño está definido y la implementación está comenzando. Todavía no hay nada utilizable; la [hoja de ruta](#hoja-de-ruta) muestra qué llega en cada release.
+> **Estado: pre-alfa.** Ya funciona la primera rebanada de punta a punta: el escáner recorre un proyecto, analiza cada archivo PHP y reporta datos de la petición que se escriben directamente en la respuesta, en texto o SARIF. El motor de taint todavía no está; la [hoja de ruta](#hoja-de-ruta) muestra qué llega en cada release.
+
+## Pruébalo
+
+Para compilar necesitas Go y un compilador de C, porque el parser se enlaza con cgo.
+
+```console
+$ go build -o sink-php ./cmd/sink-php
+$ ./sink-php scan testdata/cases
+testdata/cases/xss_direct.php:4:6: Value read from $_GET is written to the HTML response without escaping. [php/reflected-xss]
+    echo $_GET['q']; // expect: php/reflected-xss
+...
+14 findings in 3 files
+$ ./sink-php scan --format sarif -o results.sarif --stats ruta/al/proyecto
+```
+
+El código de salida es 0 cuando no se reporta nada, 1 cuando hay hallazgos y 2 cuando el escaneo no pudo ejecutarse. `--stats` imprime cuántos archivos se analizaron y cuántos tenían sintaxis que el parser no entendió.
 
 ## Qué es
 

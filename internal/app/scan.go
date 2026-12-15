@@ -1,0 +1,196 @@
+/*
+ * @file scan.go
+ * @brief ScanProject use case and the ports it needs (Sources, Frontend, Worker, Reporter). Analyzes files in
+ * parallel and returns a deterministic result.
+ * @author Santiago Caicedo
+ */
+
+// Package app holds the use cases of the analyzer and the ports they need.
+// Adapters implement the ports; main wires them together.
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sort"
+	"sync"
+
+	"github.com/santyxswc/sink-php/internal/domain"
+)
+
+// Sources lists and reads the files of a project.
+type Sources interface {
+	// List returns the PHP files under root in a stable order, plus the
+	// entries it had to skip.
+	List(ctx context.Context, root string) (files []string, skipped []Skipped, err error)
+	// Read returns the content of one listed file.
+	Read(path string) ([]byte, error)
+}
+
+// Frontend turns source files into analysis results. A Frontend is safe for
+// concurrent use; the workers it creates are not.
+type Frontend interface {
+	Rules() []domain.Rule
+	NewWorker() (Worker, error)
+}
+
+// Worker analyzes one file at a time. It must be closed by the goroutine
+// that created it.
+type Worker interface {
+	Analyze(ctx context.Context, path string, src []byte) (FileResult, error)
+	Close()
+}
+
+// Reporter writes a scan result in one output format.
+type Reporter interface {
+	Report(w io.Writer, r Result) error
+}
+
+// FileResult is what a worker learned from one file.
+type FileResult struct {
+	Findings     []domain.Finding
+	Lines        int
+	ErrorNodes   int // subtrees the parser could not understand
+	MissingNodes int // tokens the parser had to invent to recover
+}
+
+// Skipped records a file or directory that was not analyzed, and why.
+type Skipped struct {
+	Path   string
+	Reason string
+}
+
+// Stats summarizes how much was scanned and how well it parsed.
+type Stats struct {
+	Files                 int
+	Bytes                 int64
+	Lines                 int
+	FilesWithSyntaxErrors int
+	ErrorNodes            int
+	MissingNodes          int
+	Skipped               []Skipped
+}
+
+// Result is the outcome of scanning a project.
+type Result struct {
+	Rules    []domain.Rule
+	Findings []domain.Finding
+	Stats    Stats
+}
+
+// Scanner is the ScanProject use case.
+type Scanner struct {
+	Sources  Sources
+	Frontend Frontend
+	Workers  int // number of files analyzed in parallel; values below 1 mean 1
+}
+
+// Scan analyzes every PHP file under root. Problems with single files are
+// recorded in Stats.Skipped; only failures that make the whole scan
+// meaningless are returned as an error. The result is deterministic: the
+// same input gives the same findings in the same order.
+func (s Scanner) Scan(ctx context.Context, root string) (Result, error) {
+	files, skipped, err := s.Sources.List(ctx, root)
+	if err != nil {
+		return Result{}, fmt.Errorf("list sources: %w", err)
+	}
+
+	workers := max(s.Workers, 1)
+	workers = min(workers, max(len(files), 1))
+
+	type outcome struct {
+		res     FileResult
+		bytes   int64
+		skipped string
+	}
+	outcomes := make([]outcome, len(files))
+	jobs := make(chan int)
+	workerErrs := make([]error, workers)
+
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			worker, err := s.Frontend.NewWorker()
+			if err != nil {
+				workerErrs[w] = err
+				for range jobs { // drain so the producer never blocks
+				}
+				return
+			}
+			defer worker.Close()
+			for i := range jobs {
+				src, err := s.Sources.Read(files[i])
+				if err != nil {
+					outcomes[i].skipped = err.Error()
+					continue
+				}
+				res, err := worker.Analyze(ctx, filepath.ToSlash(files[i]), src)
+				if err != nil {
+					outcomes[i].skipped = err.Error()
+					continue
+				}
+				outcomes[i].res = res
+				outcomes[i].bytes = int64(len(src))
+			}
+		}()
+	}
+
+feed:
+	for i := range files {
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	if err := errors.Join(workerErrs...); err != nil {
+		return Result{}, fmt.Errorf("start frontend: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+
+	result := Result{Rules: s.Frontend.Rules()}
+	result.Stats.Skipped = skipped
+	for i, o := range outcomes {
+		if o.skipped != "" {
+			result.Stats.Skipped = append(result.Stats.Skipped, Skipped{Path: filepath.ToSlash(files[i]), Reason: o.skipped})
+			continue
+		}
+		result.Stats.Files++
+		result.Stats.Bytes += o.bytes
+		result.Stats.Lines += o.res.Lines
+		result.Stats.ErrorNodes += o.res.ErrorNodes
+		result.Stats.MissingNodes += o.res.MissingNodes
+		if o.res.ErrorNodes+o.res.MissingNodes > 0 {
+			result.Stats.FilesWithSyntaxErrors++
+		}
+		result.Findings = append(result.Findings, o.res.Findings...)
+	}
+
+	sort.SliceStable(result.Findings, func(i, j int) bool {
+		a, b := result.Findings[i], result.Findings[j]
+		if a.Location.Path != b.Location.Path {
+			return a.Location.Path < b.Location.Path
+		}
+		if a.Location.Start != b.Location.Start {
+			if a.Location.Start.Line != b.Location.Start.Line {
+				return a.Location.Start.Line < b.Location.Start.Line
+			}
+			return a.Location.Start.Column < b.Location.Start.Column
+		}
+		return a.RuleID < b.RuleID
+	})
+	sort.SliceStable(result.Stats.Skipped, func(i, j int) bool {
+		return result.Stats.Skipped[i].Path < result.Stats.Skipped[j].Path
+	})
+	return result, nil
+}

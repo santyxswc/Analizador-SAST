@@ -1,0 +1,155 @@
+/*
+ * @file cli.go
+ * @brief Command line of sink-php: the scan command, its flags, the exit codes and the wiring of adapters into the
+ * scan use case.
+ * @author Santiago Caicedo
+ */
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+
+	"github.com/spf13/cobra"
+
+	"github.com/santyxswc/sink-php/internal/adapters/fs"
+	"github.com/santyxswc/sink-php/internal/adapters/phpfrontend"
+	"github.com/santyxswc/sink-php/internal/adapters/report"
+	"github.com/santyxswc/sink-php/internal/app"
+)
+
+// Exit codes of the command. They are part of its contract with CI.
+const (
+	exitClean    = 0 // the scan finished and reported nothing
+	exitFindings = 1 // the scan finished and reported at least one finding
+	exitError    = 2 // wrong usage, or the scan could not be completed
+)
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = ""
+
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
+// errFindings tells run that the scan succeeded and found something.
+var errFindings = errors.New("findings reported")
+
+// run executes the command line and returns the process exit code.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	root := newRootCommand(stdout, stderr)
+	root.SetArgs(args)
+	err := root.ExecuteContext(ctx)
+	switch {
+	case err == nil:
+		return exitClean
+	case errors.Is(err, errFindings):
+		return exitFindings
+	default:
+		fmt.Fprintf(stderr, "sink-php: %v\n", err)
+		return exitError
+	}
+}
+
+func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
+	root := &cobra.Command{
+		Use:           "sink-php",
+		Short:         "Taint analysis for PHP and Laravel",
+		Long:          "sink-php finds injection flaws in PHP code and reports them as text or SARIF.",
+		Version:       buildVersion(),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+	root.SetVersionTemplate("sink-php {{.Version}}\n")
+	root.AddCommand(newScanCommand(stdout, stderr))
+	return root
+}
+
+func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
+	var (
+		format  string
+		output  string
+		stats   bool
+		workers int
+	)
+	cmd := &cobra.Command{
+		Use:   "scan <path>",
+		Short: "Scan a PHP file or a directory tree",
+		Long: "Scan a PHP file or every .php file under a directory.\n\n" +
+			"Exit status: 0 when nothing is reported, 1 when there are findings,\n" +
+			"2 on wrong usage or when the scan could not be completed.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var reporter app.Reporter
+			switch format {
+			case "text":
+				reporter = report.Text{}
+			case "sarif":
+				reporter = report.SARIF{ToolVersion: buildVersion()}
+			default:
+				return fmt.Errorf("unknown format %q: use text or sarif", format)
+			}
+			if workers < 1 {
+				return fmt.Errorf("--workers must be at least 1")
+			}
+
+			frontend, err := phpfrontend.New()
+			if err != nil {
+				return err
+			}
+			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: workers}
+			result, err := scanner.Scan(cmd.Context(), filepath.Clean(args[0]))
+			if err != nil {
+				return err
+			}
+
+			if err := writeReport(reporter, result, output, stdout); err != nil {
+				return err
+			}
+			if stats {
+				if err := report.WriteStats(stderr, result.Stats); err != nil {
+					return err
+				}
+			}
+			if len(result.Findings) > 0 {
+				return errFindings
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&format, "format", "text", "output format: text or sarif")
+	cmd.Flags().StringVarP(&output, "output", "o", "", "write the report to this file instead of standard output")
+	cmd.Flags().BoolVar(&stats, "stats", false, "print parse statistics to standard error")
+	cmd.Flags().IntVar(&workers, "workers", runtime.GOMAXPROCS(0), "number of files analyzed in parallel")
+	return cmd
+}
+
+func writeReport(reporter app.Reporter, result app.Result, output string, stdout io.Writer) error {
+	if output == "" {
+		return reporter.Report(stdout, result)
+	}
+	f, err := os.Create(output) // #nosec G304 -- the output path is chosen by the user on the command line
+	if err != nil {
+		return err
+	}
+	if err := reporter.Report(f, result); err != nil {
+		_ = f.Close() // the report error is the one worth returning
+		return err
+	}
+	return f.Close()
+}
