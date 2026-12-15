@@ -6,7 +6,23 @@ Interprocedural taint analysis for PHP and Laravel, shipped as a single Go binar
 
 The name comes from taint analysis: a *sink* is the dangerous function that untrusted data must never reach.
 
-> **Status: pre-alpha.** The design is settled and the implementation is starting. Nothing here is usable yet; the [roadmap](#roadmap) shows what lands in each release.
+> **Status: pre-alpha.** The first end-to-end slice works: the scanner walks a project, parses every PHP file and reports request data echoed straight to the response, as text or SARIF. The taint engine is not there yet; the [roadmap](#roadmap) shows what lands in each release.
+
+## Try it
+
+Building needs Go and a C compiler, because the parser is linked through cgo.
+
+```console
+$ go build -o sink-php ./cmd/sink-php
+$ ./sink-php scan testdata/cases
+testdata/cases/xss_direct.php:4:6: Value read from $_GET is written to the HTML response without escaping. [php/reflected-xss]
+    echo $_GET['q']; // expect: php/reflected-xss
+...
+14 findings in 3 files
+$ ./sink-php scan --format sarif -o results.sarif --stats path/to/project
+```
+
+The exit status is 0 when nothing is reported, 1 when there are findings and 2 when the scan could not run. `--stats` prints how many files were analyzed and how many had syntax the parser could not understand.
 
 ## What it is
 
