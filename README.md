@@ -46,7 +46,7 @@ The exit status is 0 when nothing is reported, 1 when there are findings and 2 w
 $ ./sink-php scan --format sarif -o results.sarif --stats path/to/project
 ```
 
-`--format sarif` writes SARIF 2.1.0, `-o` writes the report to a file and `--stats` prints parse and analysis statistics to standard error. `--fail-on high` keeps exit status 1 for findings of high or critical severity only; the report still lists every finding. Run `./sink-php scan --help` for the rest.
+`--format sarif` writes SARIF 2.1.0, `-o` writes the report to a file and `--stats` prints parse and analysis statistics to standard error. `--fail-on high` keeps exit status 1 for findings of high or critical severity only; the report still lists every finding. `--no-suppressions` reports the findings that `sink-php:ignore` comments silence, which is useful when you scan somebody else's change. Files ending in `.php`, `.phtml`, `.inc`, `.php3`, `.php4`, `.php5` and `.php7` are scanned. Symbolic links and the `vendor` and `node_modules` directories are not entered. Standard error says how many paths were skipped, and `--stats` lists them. Run `./sink-php scan --help` for the rest.
 
 ## What it finds
 
@@ -102,7 +102,7 @@ testdata/cases/laravel_app/resources/views/profile/show.blade.php:6:28: Untruste
 // sink-php:ignore php/sql-injection -- the table name comes from a constant list
 ```
 
-Without rule ids it silences every rule on that line.
+Without rule ids it silences every rule on that line. `--no-suppressions` ignores these comments.
 
 **Report only new findings.** Pass the SARIF report of an earlier scan:
 
@@ -182,6 +182,8 @@ The decisions that shape the analysis:
 
 Every finding on DVWA was reviewed by hand. Precision, recall and the cause of each miss are published in [docs/evaluation.md](docs/evaluation.md). For performance, the Laravel framework sources (3,212 files, about 590,000 lines) are scanned in about 3 seconds using about 680 MB on a 16-core laptop, with 0 findings.
 
+The analyzer is also run on eight published and fixed vulnerabilities in open-source PHP projects: Pheditor, PrivateBin, YOURLS, Codiad, TorrentPier (two), MantisBT and Admidio. The flow of the advisory is reported in all 8 of the vulnerable releases. In 1 of them (MantisBT) it is reported for the wrong reason, and in 1 (Codiad) it is named after the wrong source. The fixed release is silent on that flow in 4 of 8; the other four fail because the fix is a check inside a function of the program, or because object fields and run-time variable names are not told apart. The cases were chosen among flaws the analyzer could plausibly reach, so these numbers describe flows it is meant to handle and are not an estimate of its recall. The reproductions run as tests, and the corpus lists each cause: [testdata/cves/README.md](testdata/cves/README.md).
+
 ## Limitations
 
 sink-php is not sound and does not claim to be. No findings does not mean the code is safe. Known gaps:
@@ -219,6 +221,8 @@ Next:
 - [docs/design.md](docs/design.md): the IR and the taint analysis.
 - [docs/evaluation.md](docs/evaluation.md): results on DVWA.
 - [docs/rules.md](docs/rules.md): how to write rule files.
+- [docs/threat-model.md](docs/threat-model.md): what the tool trusts, what it does with hostile input, and what it does not protect against.
+- [testdata/cves/README.md](testdata/cves/README.md): the corpus of published vulnerabilities, with results and the cause of each miss.
 - [docs/adr/](docs/adr/): architecture decision records.
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 - [SECURITY.md](SECURITY.md)

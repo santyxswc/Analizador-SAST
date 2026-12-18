@@ -46,7 +46,7 @@ El código de salida es 0 cuando no se reporta nada, 1 cuando hay hallazgos y 2 
 $ ./sink-php scan --format sarif -o results.sarif --stats ruta/al/proyecto
 ```
 
-`--format sarif` escribe SARIF 2.1.0, `-o` guarda el reporte en un archivo y `--stats` imprime estadísticas del análisis en la salida de error. `--fail-on high` deja el código de salida 1 solo para hallazgos de severidad alta o crítica; el reporte sigue listando todos los hallazgos. Ejecuta `./sink-php scan --help` para ver el resto.
+`--format sarif` escribe SARIF 2.1.0, `-o` guarda el reporte en un archivo y `--stats` imprime estadísticas del análisis en la salida de error. `--fail-on high` deja el código de salida 1 solo para hallazgos de severidad alta o crítica; el reporte sigue listando todos los hallazgos. `--no-suppressions` reporta los hallazgos que silencian los comentarios `sink-php:ignore`, útil cuando escaneas un cambio de otra persona. Se escanean los archivos que terminan en `.php`, `.phtml`, `.inc`, `.php3`, `.php4`, `.php5` y `.php7`. No se entra en los enlaces simbólicos ni en los directorios `vendor` y `node_modules`. La salida de error indica cuántas rutas se omitieron y `--stats` las lista. Ejecuta `./sink-php scan --help` para ver el resto.
 
 ## Qué encuentra
 
@@ -102,7 +102,7 @@ testdata/cases/laravel_app/resources/views/profile/show.blade.php:6:28: Untruste
 // sink-php:ignore php/sql-injection -- the table name comes from a constant list
 ```
 
-Sin ids de regla silencia todas las reglas de esa línea.
+Sin ids de regla silencia todas las reglas de esa línea. `--no-suppressions` ignora estos comentarios.
 
 **Reportar solo hallazgos nuevos.** Pasa el reporte SARIF de un escaneo anterior:
 
@@ -182,6 +182,8 @@ Las decisiones que dan forma al análisis:
 
 Cada hallazgo en DVWA se revisó a mano. La precisión, la cobertura (recall) y la causa de cada fallo se publican en [docs/evaluation.md](docs/evaluation.md). En rendimiento, el código fuente del framework Laravel (3.212 archivos, unas 590.000 líneas) se escanea en unos 3 segundos con unos 680 MB en un portátil de 16 núcleos, con 0 hallazgos.
 
+El analizador también se ejecuta sobre ocho vulnerabilidades publicadas y corregidas de proyectos PHP de código abierto: Pheditor, PrivateBin, YOURLS, Codiad, TorrentPier (dos), MantisBT y Admidio. El flujo del aviso se reporta en las 8 versiones vulnerables. En 1 de ellas (MantisBT) se reporta por una razón equivocada y en 1 (Codiad) lleva el nombre de otra fuente. La versión corregida queda en silencio en ese flujo en 4 de 8; en las otras cuatro falla porque la corrección es una comprobación dentro de una función del programa, o porque no se distinguen los campos de un objeto ni los nombres de variable calculados en ejecución. Los casos se eligieron entre fallos que el analizador podía alcanzar, así que estas cifras describen flujos que debe manejar y no estiman su cobertura (recall). Las reproducciones se ejecutan como pruebas y el corpus da la causa de cada fallo: [testdata/cves/README.md](testdata/cves/README.md).
+
 ## Limitaciones
 
 sink-php no es sólido (sound) ni pretende serlo. Cero hallazgos no significa que el código sea seguro. Vacíos conocidos:
@@ -219,6 +221,8 @@ Siguiente:
 - [docs/design.md](docs/design.md): la IR y el análisis de taint.
 - [docs/evaluation.md](docs/evaluation.md): resultados sobre DVWA.
 - [docs/rules.md](docs/rules.md): cómo escribir archivos de reglas.
+- [docs/threat-model.md](docs/threat-model.md): en qué confía la herramienta, qué hace con entrada hostil y de qué no protege.
+- [testdata/cves/README.md](testdata/cves/README.md): el corpus de vulnerabilidades publicadas, con resultados y la causa de cada fallo.
 - [docs/adr/](docs/adr/): registros de decisiones de arquitectura.
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 - [SECURITY.md](SECURITY.md)

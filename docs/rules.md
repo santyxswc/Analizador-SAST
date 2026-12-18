@@ -110,7 +110,7 @@ A position is a part of a call.
 | --- | --- | --- |
 | `arg: N` | Argument `N`, counted from 0 (up to 255). The receiver is not an argument. | `arg` of a sink, a call source and a guard. Also `trusted` and `safe-pattern`. |
 | `arg: all` | Every argument. Written without quotes. | `arg` of a sink. |
-| `arg[N]` | Argument `N`. | `from`. |
+| `arg[N]` | Argument `N`. | `from` and `to`. |
 | `arg[*]` | Every argument. | `from`. |
 | `receiver` | The object a method is called on. | `from` and `to`. |
 | `return` | The value the call returns. | `to`. |
@@ -207,9 +207,30 @@ propagators:
 | `id`, matcher, `unknown-receiver` | as above | as above |
 | `removes` | required: `all` or a non-empty list of kinds | not accepted |
 | `from` | `arg[N]`, `arg[*]` or `receiver`. Default `arg[*]`. | Same, but required. |
-| `to` | `return` or `receiver`. Default `return`. | Same. Default `return`. |
+| `to` | `return`, `receiver` or `arg[N]`. Default `return`. | Same. Default `return`. |
 
 A flow to `receiver` is a weak write: it adds taint to the receiver and removes nothing from it.
+
+A flow to `arg[N]` is for a function that fills an argument passed by reference. The argument at that position, when it is a variable, is written with the taint of the `from` position. `arg[*]` is not accepted as `to`. The PHP pack describes four such functions:
+
+```yaml
+propagators:
+  - id: php.preg-match.matches
+    function: preg_match
+    from: arg[1]
+    to: arg[2]
+  - id: php.parse-str.result
+    function: parse_str
+    from: arg[0]
+    to: arg[1]
+```
+
+After `preg_match($re, $_GET['p'], $m)`, `$m` holds the taint of `$_GET['p']`, and `mysqli_query($db, $m[1])` is reported. The same holds for `preg_match_all`, `parse_str` and `mb_parse_str`. A rule that ends at `arg[*]` is refused:
+
+```console
+$ sink-php rules validate bad
+sink-php: bad/bad.yaml:6:9: to is return, receiver or arg[N]
+```
 
 Two points about the engine's default for calls that no entry describes. Such a call returns the join of the taint of its arguments and receiver. An entry that only names the call as a sink leaves this default as it is. An entry that is a source or a flow replaces it: the result is only what the entries say. A function that returns a number, such as `count`, is therefore written as a sanitizer with `removes: all`. A sanitizer with `from: arg[0]` also stops the other arguments from reaching the result.
 
@@ -350,7 +371,7 @@ echo $name;
 
 ```console
 $ sink-php rules validate security
-ok: 7 kinds, 7 rules, 38 sources, 102 sinks, 147 sanitizers and propagators, 17 guards
+ok: 7 kinds, 7 rules, 38 sources, 102 sinks, 151 sanitizers and propagators, 17 guards
 $ sink-php scan --rules security t.php
 t.php:3:1: Untrusted data from `acme_input()` reaches `->run()` [php/sql-injection]
     $db->run("SELECT * FROM t WHERE n = '$name'");
@@ -379,6 +400,6 @@ Version 1 has no key for these. The Laravel pack needs them, so they are written
 * **Functions that never return.** Functions that throw or end the request, such as `abort()` and `dd()`. The code after a check whose failing branch calls one is reached only when the check passed. A user pack has no way to add one.
 * **Object sources.** A class whose properties and elements hold request data, such as `$request->name`.
 
-Besides these, a user pack cannot disable or change a shipped entry, cannot make a sanitizer depend on the value of an argument (`htmlspecialchars($x, ENT_NOQUOTES)`), cannot undo a sanitizer (`html_entity_decode`), and cannot describe flows into by-reference parameters. See [ADR 0003](adr/0003-rule-format.md) for the full list.
+Besides these, a user pack cannot disable or change a shipped entry, cannot make a sanitizer depend on the value of an argument (`htmlspecialchars($x, ENT_NOQUOTES)`), cannot undo a sanitizer (`html_entity_decode`). See [ADR 0003](adr/0003-rule-format.md) for the full list.
 
 Two things the ADR describes are not in the tool yet: the `sink-php rules test` command with its `// expect:` fixtures, and the JSON Schema for editors. The only checker today is `sink-php rules validate`. The ADR also says that findings that rely on `unknown-receiver: match` carry a lower confidence. Findings do not carry one yet.

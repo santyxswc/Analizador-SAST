@@ -216,7 +216,7 @@ Every block created while a region is open lists that region's handlers. Inside 
 
 The try body ends with a jump to `join`, or to `after` if there is no `finally`. Each catch entry starts with `catch T1|T2` bound to the catch variable, then the catch body, then a jump to the same target. Catch bodies are lowered with only the outer region open, so an exception inside a catch reaches the `rethrow` block but not the sibling catches.
 
-The finally body is lowered once per way out. `join` gets a copy followed by a jump to `after`. `rethrow` gets a copy followed by a `rethrow` terminator. A `return`, `break` or `continue` that leaves the region gets a copy inline, innermost region first, before its own jump. Copies are lowered outside the region they belong to.
+The finally body is lowered once per way out. `join` gets a copy followed by a jump to `after`. `rethrow` gets a copy followed by a `rethrow` terminator. A `return`, `break` or `continue` that leaves the region gets a copy inline, innermost region first, before its own jump. Copies are lowered outside the region they belong to. A label inside a finally body belongs to the copy that holds it. The copies do not share labels, so the code after a label in one copy is not reached from another.
 
 ```php
 function f($x) {
@@ -358,7 +358,7 @@ Closures and classes inside a `finally` body that is lowered several times are d
 * **`break N` beyond the nesting is dropped.** The lowering does not report it.
 * **References are marked, not tracked.** `assign-ref` records the alias, and by-reference parameters and captures are flagged. An argument passed to a by-reference parameter is not distinguished at the call site, and a `&` inside a destructuring pattern is ignored.
 * **Generators are not unrolled.** A `yield` does not split the function into resumption points.
-* **Depth limit.** The recursion over nested statements and expressions stops at `maxLowerDepth` (500). Deeper code becomes an `opaque` instruction named after the node kind, and its operands are not lowered.
+* **Depth limit.** The recursion over nested statements and expressions stops at `maxLowerDepth` (500). Deeper code becomes an `opaque` instruction named after the node kind, and its operands are not lowered. The file is listed under `skipped` in `--stats` with the reason `code nested deeper than 500 levels was not analyzed`.
 * **Finally budget.** Each way out of a `try ... finally` copies the finally body. Nested statements multiply the copies. After `maxFinallyCopies` (256) copies in one file, further exits get an `opaque finally()` instruction in place of the body.
 * **Opaque instructions are counted.** `--stats` prints the number of opaque instructions and the functions that contain one, so coverage is measured and not assumed.
 * **Parse errors become opaque instructions.** tree-sitter recovers from syntax errors and leaves `ERROR` nodes. The lowering turns each into an `opaque ERROR(...)` with the expressions found inside it. The counts are in `File.ErrorNodes` and `File.MissingNodes`.
@@ -605,7 +605,7 @@ The path reaches the sink of `file_get_contents`, and the `echo` of its result i
 
 Constructs are sinks the same way. For `include` the path is the checked argument.
 
-**Flows.** A flow moves taint from a position (an argument, all arguments or the receiver) to the return value or to the receiver, removing some kinds on the way. A sanitizer is a flow that removes kinds. A propagator removes none. A flow to the receiver is a weak write: it adds to the receiver and removes nothing from it.
+**Flows.** A flow moves taint from a position (an argument, all arguments or the receiver) to the return value, to the receiver or to another argument, removing some kinds on the way. A sanitizer is a flow that removes kinds. A propagator removes none. A flow to the receiver is a weak write: it adds to the receiver and removes nothing from it. A flow to `arg[N]` is for a function that fills an argument passed by reference, such as `preg_match($re, $text, $found)`. The argument at that position, when it is a variable, is written with the taint of the source position, so `$found` holds what the function took from `$text`. The write replaces what the variable held. The step is `written to` the variable `by` the call. The PHP pack uses it for `preg_match`, `preg_match_all`, `parse_str` and `mb_parse_str`. A call whose callee is a function of the program is not affected: it is handled by its summary.
 
 **Unknown code.** A call that no function of the program declares and that no entry of the model sources or flows is unknown code. Its result is the join of the taint of every argument and of the receiver. The step is `returned by`. A call whose callee is computed (`$obj->$m()`, or `$f($x)` where `$f` does not hold exactly one known closure) is unknown code. Arguments and the receiver are not changed by the call. An entry that only names the call as a sink does not stop the default, so `$db->query($x)` gives a tainted result when `$x` is tainted. An entry that is a source or a flow does stop it: the result is only what the entries say. This is why a function that is modelled as returning a number, such as `count`, is listed in the model as a flow that removes every kind.
 
@@ -1026,9 +1026,9 @@ The finding is at the sink, in `view.php`; the first trace step is in `index.php
 
 A finding is located at the sink: the `echo` or the call that reaches it. When the source is in a caller or another file, the finding is still at the sink, and the first step of the trace is where the data entered.
 
-A finding is one source and one sink. The key is the location of the sink, the location of the first trace step and the rule. A flow found through several callers, or through the model and a summary, is reported once. The same sink reached by several sources is reported once for each. A kind that the model has no rule for is not reported.
+A finding is one source and one sink. The key is the location of the sink, the rule, the location of the first trace step and the variable the data came from, without its keys (`$_GET`, `$_POST`). Two sources that are read by one instruction are one item and one finding ([Abstract values](#abstract-values)). A flow found through several callers, or through the model and a summary, is reported once. A trace does not repeat a step: when data goes round a recursion, each place appears once, at its first visit. The same sink reached by several sources is reported once for each. A kind that the model has no rule for is not reported.
 
-The message is ``Untrusted data from `$_GET["name"]` reaches `echo` ``. It names the expression of the first step. It is `Untrusted data reaches ...` when the first step has none.
+The message is ``Untrusted data from `$_GET["name"]` reaches `echo` ``. It names the expression of the first step, as the code wrote it, with `...` where a key is computed: `$_COOKIE[$name]` is shown as `$_COOKIE[...]`. It is `Untrusted data reaches ...` when the first step has none.
 
 A trace is a chain of steps, from the source to the sink. A step is added when:
 
@@ -1040,6 +1040,7 @@ A trace is a chain of steps, from the source to the sink. A step is added when:
 | A value is assigned to a variable or a static property | `assigned to` the place |
 | A flow of the model moves it | `passes through` the call |
 | A flow stores it in the receiver | `stored in the object by` the call |
+| A flow writes it to an argument | `written to` the variable `by` the call |
 | Unknown code, or a summary, returns it | `returned by` the call |
 | A summary stores it in the receiver | `stored in the object by` the call |
 | A summary says the argument reaches a sink | `passed to` the call, followed by the steps of the callee |
@@ -1078,7 +1079,7 @@ callee.php:4:3: Untrusted data from `$_POST["m"]` reaches `echo` [php/reflected-
 * **No aliasing.** `$b =& $a` is a copy at that point. A later write through one name is not seen through the other. Assigning an object copies its cell.
 * **Fields one level deep.** `$a['x']['y']` and `$a['x']['z']` are one field. Fields written inside a method are summarized as the object as a whole.
 * **Callbacks.** A closure passed to `array_map` or `usort`, or stored in an array or a property, is not called by the analysis: only a variable that holds one closure is followed. Data a closure captures that depends on the parameters of the creating function is dropped.
-* **Output through parameters.** A callee does not write back to its arguments. Only the receiver is updated. Taint that a function stores in an object it receives as a parameter, or in a by-reference parameter, is lost to the caller.
+* **Output through parameters.** A callee does not write back to its arguments. Only the receiver is updated. Taint that a function stores in an object it receives as a parameter, or in a by-reference parameter, is lost to the caller. The exception is a function of the model with a flow to `arg[N]`.
 * **Functions do not write globals.** `global $x; $x = ...` in a function does not reach the store. Static properties are tracked inside one function and through includes, not between functions.
 * **Exceptions carry no taint.** The variable of a `catch` is clean.
 * **No second-order flows.** Data from a database, a session or a file is not a source, unless the model names the call that reads it.
@@ -1397,6 +1398,7 @@ The rules of the marker:
 * The marker on the line above counts only when that line holds nothing but the comment. The comment may open with `//`, `#`, `/*`, `*`, `<!--`, `{{--`, or the same after `<?php`, and nothing but its end may follow the marker. A marker at the end of a statement covers that statement only.
 * For a statement on several lines, the marker goes on the first line, where the call starts. A marker on a later line, or on the line of the source, does not count.
 * A silenced finding is not reported and is counted in `findings suppressed` of `--stats`.
+* `--no-suppressions` ignores the markers: the findings they silence are reported. It is for scans of somebody else's change, where a marker may have been added to hide a flaw.
 
 ### Fingerprints
 
@@ -1499,3 +1501,28 @@ $ sink-php scan --fail-on any xss.php > /dev/null; echo $?
 ```
 
 A file that cannot be read or parsed does not make the scan fail. It is listed under `skipped` in `--stats`, and the others are analyzed.
+
+### What a scan reads
+
+A scan takes the files whose name ends in `.php`, `.phtml`, `.inc`, `.php3`, `.php4`, `.php5` or `.php7`, in any case, and the files that end in `.blade.php`. A path given as a file is read whatever its name.
+
+Some paths are left out, and a scan that left something out must not look like a scan that found nothing:
+
+* A symbolic link is not followed, so a link cannot pull in files from outside the root. It is listed as skipped.
+* A file that is not a regular file is listed as skipped.
+* The directories `vendor` and `node_modules` are not entered. They are listed as skipped, because third-party code is code that nobody looked at. `.git` is left out without a mention.
+* A file that cannot be read or parsed, or whose code is nested deeper than 500 levels, is listed with the reason.
+
+Without `--stats`, standard error gets one line when any of these happened, `sink-php: N paths were skipped or analyzed only in part; run with --stats to list them`. The directories left out on purpose are not counted in it. With `--stats`, the list is part of the statistics.
+
+```console
+$ sink-php scan --stats ext
+...
+skipped:                  2
+  ext/l.php: symbolic link, not followed
+  ext/vendor: directory left out of the scan
+```
+
+The time budget of a file is 10 seconds, and it covers parsing and lowering. A file that takes longer is skipped with its reason. A cancellation (an interrupt) stops lowering and stops the taint analysis between two functions.
+
+With `-o`, the report is written to that path. If the path is a symbolic link, the scan fails with `<path> is a symbolic link: the report is not written through it`. The output path is often inside the tree under scan, where somebody else may have left a link that points to a file the tool should not overwrite.
