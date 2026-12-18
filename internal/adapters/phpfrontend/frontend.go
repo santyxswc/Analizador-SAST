@@ -26,6 +26,7 @@ import (
 
 	"github.com/santyxswc/sink-php/internal/app"
 	"github.com/santyxswc/sink-php/internal/domain"
+	"github.com/santyxswc/sink-php/internal/ir"
 )
 
 // DefaultParseBudget is the longest a single file may take to parse.
@@ -68,11 +69,21 @@ var kindNames = map[string]kind{
 	"variable_name":            kindVariableName,
 }
 
+// loweringFields are the grammar fields the lowering reads.
+var loweringFields = []string{
+	"left", "right", "operator", "condition", "body", "alternative", "name", "object", "scope", "function",
+	"arguments", "value", "type", "parameters", "reference_modifier", "static_modifier", "initialize", "update",
+	"return_expression", "conditional_expressions", "alias", "argument",
+}
+
 // Frontend implements app.Frontend. It is immutable after New and safe for
 // concurrent use.
 type Frontend struct {
 	language    *ts.Language
-	kinds       []kind // indexed by grammar symbol id
+	kinds       []kind            // indexed by grammar symbol id
+	kindNames   []string          // grammar name of every symbol id
+	kindNamed   []bool            // whether a symbol id is a named node
+	fields      map[string]uint16 // field ids used by the lowering
 	fieldOp     uint16
 	fieldBody   uint16
 	fieldAlt    uint16
@@ -111,6 +122,21 @@ func New() (*Frontend, error) {
 		if !found[k] {
 			return nil, fmt.Errorf("PHP grammar has no node kind %q", name)
 		}
+	}
+
+	f.kindNames = make([]string, len(f.kinds))
+	f.kindNamed = make([]bool, len(f.kinds))
+	for id := range f.kindNames {
+		f.kindNames[id] = language.NodeKindForId(uint16(id))   // #nosec G115 -- as above
+		f.kindNamed[id] = language.NodeKindIsNamed(uint16(id)) // #nosec G115 -- as above
+	}
+	f.fields = make(map[string]uint16, len(loweringFields))
+	for _, name := range loweringFields {
+		id := language.FieldIdForName(name)
+		if id == 0 {
+			return nil, fmt.Errorf("PHP grammar has no field %q", name)
+		}
+		f.fields[name] = id
 	}
 
 	fields := map[string]*uint16{
@@ -153,7 +179,8 @@ func (w *worker) Close() {
 	w.parser.Close()
 }
 
-// Analyze parses one file and returns its findings and parse statistics.
+// Analyze parses one file and returns its findings, its IR and parse
+// statistics.
 // Syntax errors are not failures: tree-sitter always returns a tree, and the
 // parts it could not understand are counted. An error is returned only when
 // the file could not be parsed within the time budget or ctx was cancelled.
@@ -195,11 +222,21 @@ func (w *worker) Analyze(ctx context.Context, path string, src []byte) (app.File
 	a := analysis{frontend: w.frontend, path: path, src: src}
 	a.walk(tree.RootNode())
 
-	return app.FileResult{
-		Findings:     a.findings,
+	file := &ir.File{
+		Path:         path,
 		Lines:        countLines(src),
 		ErrorNodes:   a.errorNodes,
 		MissingNodes: a.missingNodes,
+	}
+	lw := lowerer{fe: w.frontend, src: src, pos: positioner{src: src}, file: file}
+	lw.lowerFile(tree.RootNode())
+
+	return app.FileResult{
+		Findings:     a.findings,
+		IR:           file,
+		Lines:        file.Lines,
+		ErrorNodes:   file.ErrorNodes,
+		MissingNodes: file.MissingNodes,
 	}, nil
 }
 
