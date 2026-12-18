@@ -1,0 +1,598 @@
+/*
+ * @file engine_test.go
+ * @brief End-to-end tests of the taint analysis: PHP source is lowered by the real frontend and analyzed with the
+ * built-in rules; each case states the lines and rules that must be reported, and nothing else may be.
+ * @author Santiago Caicedo
+ */
+
+package taint_test
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/santyxswc/sink-php/internal/adapters/phpfrontend"
+	"github.com/santyxswc/sink-php/internal/adapters/rules"
+	"github.com/santyxswc/sink-php/internal/domain"
+	"github.com/santyxswc/sink-php/internal/ir"
+	"github.com/santyxswc/sink-php/internal/taint"
+)
+
+const (
+	xss  = "php/reflected-xss"
+	sqli = "php/sql-injection"
+)
+
+// analyze lowers the sources and runs the taint analysis on them as one
+// program. Sources are named a.php, b.php, ... in order; a source that
+// starts with a line "@path" is given that path instead.
+func analyze(t testing.TB, sources ...string) []domain.Finding {
+	t.Helper()
+	frontend, err := phpfrontend.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := frontend.NewWorker()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+	model, err := rules.Builtin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []*ir.File
+	for i, src := range sources {
+		name := string(rune('a'+i)) + ".php"
+		if rest, ok := strings.CutPrefix(src, "@"); ok {
+			name, src, _ = strings.Cut(rest, "\n")
+		}
+		res, err := worker.Analyze(context.Background(), name, []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ErrorNodes+res.MissingNodes != 0 {
+			t.Fatalf("%s does not parse cleanly", name)
+		}
+		for _, fn := range res.IR.Functions {
+			if err := fn.Verify(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		files = append(files, res.IR)
+	}
+	findings, stats := taint.Analyze(context.Background(), model, files)
+	if stats.NotSolved != 0 || stats.NotSettled != 0 {
+		t.Fatalf("the analysis did not converge: %+v", stats)
+	}
+	return findings
+}
+
+// summarize renders findings as "file:line rule", sorted.
+func summarize(findings []domain.Finding) []string {
+	out := make([]string, 0, len(findings))
+	for _, f := range findings {
+		out = append(out, fmt.Sprintf("%s:%d %s", f.Location.Path, f.Location.Start.Line, f.RuleID))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// at builds the expectation for a finding in a.php.
+func at(line int, rule string) string { return fmt.Sprintf("a.php:%d %s", line, rule) }
+
+type testCase struct {
+	name string
+	src  string
+	want []string
+}
+
+func run(t *testing.T, tests []testCase) {
+	t.Helper()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := summarize(analyze(t, "<?php\n"+tt.src))
+			want := append([]string{}, tt.want...)
+			sort.Strings(want)
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Errorf("source:\n%s\n got: %v\nwant: %v", tt.src, got, want)
+			}
+		})
+	}
+}
+
+func TestSourcesReachSinks(t *testing.T) {
+	run(t, []testCase{
+		{"echo", `echo $_GET['q'];`, []string{at(2, xss)}},
+		{"print", `print $_POST['q'];`, []string{at(2, xss)}},
+		{"exit", `exit($_COOKIE['q']);`, []string{at(2, xss)}},
+		{"die", `die("bad " . $_REQUEST['q']);`, []string{at(2, xss)}},
+		{"printf", `printf("%s", $_GET['q']);`, []string{at(2, xss)}},
+		{"concatenation", `echo 'a' . $_GET['q'] . 'b';`, []string{at(2, xss)}},
+		{"interpolation", `echo "a {$_GET['q']} b";`, []string{at(2, xss)}},
+		{"simple interpolation", `echo "a $_GET[q] b";`, []string{at(2, xss)}},
+		{"heredoc", "echo <<<EOT\n{$_GET['q']}\nEOT;\n", []string{at(2, xss)}},
+		{"null coalescing", `echo $_GET['q'] ?? '';`, []string{at(2, xss)}},
+		{"ternary branch", `echo $ok ? $_GET['q'] : '';`, []string{at(2, xss)}},
+		{"short ternary", `echo $_GET['q'] ?: 'none';`, []string{at(2, xss)}},
+		{"nested subscript", `echo $_POST['a']['b'];`, []string{at(2, xss)}},
+		{"one finding per sink", `echo $_GET['a'], $_GET['b'];`, []string{at(2, xss)}},
+		{"through a variable", "$q = $_GET['q'];\necho $q;", []string{at(3, xss)}},
+		{"through two variables", "$a = $_GET['q'];\n$b = $a;\n$c = \"<b>$b</b>\";\necho $c;", []string{at(5, xss)}},
+		{"compound assignment", "$html = '<p>';\n$html .= $_GET['q'];\necho $html;", []string{at(4, xss)}},
+		{"mysqli_query", "$id = $_GET['id'];\nmysqli_query($db, \"SELECT * FROM t WHERE id = $id\");", []string{at(3, sqli)}},
+		{"query method", `$pdo->query("SELECT * FROM t WHERE id = " . $_GET['id']);`, []string{at(2, sqli)}},
+		{"prepare with tainted text", `$st = $pdo->prepare("SELECT * FROM t WHERE n = '" . $_POST['n'] . "'");`, []string{at(2, sqli)}},
+		{"sprintf", "$sql = sprintf(\"SELECT * FROM t WHERE n = '%s'\", $_GET['n']);\nmysqli_query($db, $sql);", []string{at(3, sqli)}},
+		{"both rules", "$v = $_GET['v'];\necho $v;\nmysqli_query($db, \"SELECT $v\");", []string{at(3, xss), at(4, sqli)}},
+		{"extract", "extract($_GET);\necho $name;", []string{at(3, xss)}},
+		{"foreach value", "foreach ($_GET as $v) {\n  echo $v;\n}", []string{at(3, xss)}},
+		{"foreach key", "foreach ($_POST as $k => $v) {\n  echo $k;\n}", []string{at(3, xss)}},
+		{"loop carried", "$out = '';\nforeach ($rows as $r) {\n  echo $out;\n  $out = $_GET['q'];\n}", []string{at(4, xss)}},
+		{"string cast", `echo (string) $_GET['q'];`, []string{at(2, xss)}},
+		{"propagator", `echo strtoupper(trim($_GET['q']));`, []string{at(2, xss)}},
+		{"unknown function propagates", `echo my_unknown_helper($_GET['q']);`, []string{at(2, xss)}},
+	})
+}
+
+func TestSafeCodeIsNotReported(t *testing.T) {
+	run(t, []testCase{
+		{"html sanitizer", `echo htmlspecialchars($_GET['q']);`, nil},
+		{"int cast", `echo (int) $_GET['q'];`, nil},
+		{"intval", `mysqli_query($db, "SELECT * FROM t WHERE id = " . intval($_GET['id']));`, nil},
+		{"arithmetic", `echo $_GET['q'] + 1;`, nil},
+		{"condition only", `echo $_GET['q'] ? 'a' : 'b';`, nil},
+		{"comparison", "if ($_GET['mode'] === 'x') {\n  echo 'mode x';\n}", nil},
+		{"count", `echo count($_POST);`, nil},
+		{"ordinary variable", `echo $rows['q'];`, nil},
+		{"not a sink", `$q = $_GET['q'];`, nil},
+		{"overwritten", "$q = $_GET['q'];\n$q = 'safe';\necho $q;", nil},
+		{"sanitized in place", "$q = $_GET['q'];\n$q = htmlspecialchars($q);\necho $q;", nil},
+		{"bound parameter", "$st = $pdo->prepare('SELECT * FROM t WHERE id = ?');\n$st->execute([$_GET['id']]);", nil},
+		{"isset", `echo isset($_GET['q']);`, nil},
+		{"unset", "$q = $_GET['q'];\nunset($q);\necho $q;", nil},
+		{"other key of the array", "$row = ['id' => 7, 'name' => $_GET['n']];\necho $row['id'];", nil},
+		{"other property", "$o->name = $_GET['n'];\necho $o->id;", nil},
+		{"inline html", `?><p>$_GET['q']</p>`, nil},
+	})
+}
+
+func TestKindsAreTrackedSeparately(t *testing.T) {
+	run(t, []testCase{
+		{"html escaping does not stop sql", "$n = htmlspecialchars($_GET['n']);\nmysqli_query($db, \"SELECT * FROM t WHERE n = '$n'\");", []string{at(3, sqli)}},
+		{"sql escaping does not stop html", "$n = mysqli_real_escape_string($db, $_GET['n']);\necho $n;", []string{at(3, xss)}},
+		{"sql escaping stops sql", "$n = mysqli_real_escape_string($db, $_GET['n']);\nmysqli_query($db, \"SELECT * FROM t WHERE n = '$n'\");", nil},
+		{"both escapes", "$n = htmlspecialchars(addslashes($_GET['n']));\necho $n;\nmysqli_query($db, \"SELECT '$n'\");", nil},
+		{"sanitized on one branch only", "$n = $_GET['n'];\nif ($ok) {\n  $n = htmlspecialchars($n);\n}\necho $n;", []string{at(6, xss)}},
+		{"sanitized on both branches", "$n = $_GET['n'];\nif ($ok) {\n  $n = htmlspecialchars($n);\n} else {\n  $n = strip_tags($n);\n}\necho $n;", nil},
+		{"each kind keeps its own path", "$n = $_GET['n'];\nif ($ok) {\n  $n = htmlspecialchars($n);\n} else {\n  $n = addslashes($n);\n}\necho $n;\nmysqli_query($db, \"SELECT '$n'\");",
+			[]string{at(8, xss), at(9, sqli)}},
+	})
+}
+
+func TestFieldsAndArrays(t *testing.T) {
+	run(t, []testCase{
+		{"array key", "$row = ['id' => 7, 'name' => $_GET['n']];\necho $row['name'];", []string{at(3, xss)}},
+		{"whole array", "$row = ['id' => 7, 'name' => $_GET['n']];\necho implode(',', $row);", []string{at(3, xss)}},
+		{"append", "$parts = [];\n$parts[] = $_GET['q'];\necho $parts[0];", []string{at(4, xss)}},
+		{"computed key", "$a[$k] = $_GET['q'];\necho $a['x'];", []string{at(3, xss)}},
+		{"property", "$o->name = $_GET['n'];\necho $o->name;", []string{at(3, xss)}},
+		{"field overwritten", "$a['x'] = $_GET['q'];\n$a['x'] = 'safe';\necho $a['x'];", nil},
+		{"copy keeps fields", "$a = ['x' => $_GET['q'], 'y' => 1];\n$b = $a;\necho $b['y'];\necho $b['x'];", []string{at(5, xss)}},
+		{"destructuring", "[$a, $b] = [$_GET['q'], 'safe'];\necho $b;\necho $a;", []string{at(4, xss)}},
+		{"positional element", "$a = ['safe', $_GET['q']];\necho $a[0];\necho $a[1];", []string{at(4, xss)}},
+		{"nested path", "$a['x']['y'] = $_GET['q'];\necho $a['x']['z'];\necho $a['w'];", []string{at(3, xss)}},
+		{"static property", "Config::$title = $_GET['t'];\necho Config::$title;\necho Config::$other;", []string{at(3, xss)}},
+		{"compact", "$name = $_GET['n'];\n$id = 1;\n$data = compact('name', 'id');\necho $data['id'];\necho $data['name'];", []string{at(6, xss)}},
+	})
+}
+
+func TestMoreSources(t *testing.T) {
+	run(t, []testCase{
+		{"filled by reference", "preg_match('@^(.+?)/?$@', $_SERVER['REQUEST_URI'], $found);\necho $found[1];\nparse_str($_SERVER['QUERY_STRING'], $q);\necho $q['a'];\npreg_match('/x/', 'constant', $found);\necho $found[0];",
+			[]string{at(3, xss), at(5, xss)}},
+		{"request headers", "echo $_SERVER['HTTP_USER_AGENT'];\necho $_SERVER['REQUEST_URI'];\necho $_SERVER['DOCUMENT_ROOT'];\necho $_SERVER[$k];",
+			[]string{at(2, xss), at(3, xss)}},
+		{"uploaded file", "$f = $_FILES['doc'];\nmove_uploaded_file($_FILES['doc']['tmp_name'], '/srv/up/' . $_FILES['doc']['name']);\nmove_uploaded_file($_FILES['doc']['tmp_name'], '/srv/up/x');",
+			[]string{at(3, "php/path-traversal")}},
+		{"request body", "$in = json_decode(file_get_contents('php://input'), true);\nsystem('ping ' . $in['host']);\necho file_get_contents('/etc/motd');",
+			[]string{at(3, "php/command-injection")}},
+		{"request body through a stream", "$h = fopen('php://input', 'r');\n$body = stream_get_contents($h);\necho $body;\n$g = fopen('/tmp/x', 'r');\necho fread($g, 10);",
+			[]string{at(4, xss)}},
+		{"file contents are not the path", "$name = $_GET['f'];\n$text = file_get_contents('/srv/docs/' . basename($name));\necho $text;", nil},
+	})
+}
+
+func TestValidationGuards(t *testing.T) {
+	run(t, []testCase{
+		{"exit unless numeric", "$id = $_GET['id'];\nif (!is_numeric($id)) {\n  exit;\n}\nmysqli_query($db, \"SELECT $id\");\necho $id;", nil},
+		{"only inside the checked branch", "$id = $_GET['id'];\nif (ctype_digit($id)) {\n  echo $id;\n}\necho $id;", []string{at(6, xss)}},
+		{"the failed branch stays tainted", "$id = $_GET['id'];\nif (is_numeric($id)) {\n  echo 'ok';\n} else {\n  echo $id;\n}", []string{at(6, xss)}},
+		{"all operands of and", "$o = explode('.', $_GET['ip']);\nif (is_numeric($o[0]) && is_numeric($o[1])) {\n  system('ping ' . $o[0] . '.' . $o[1]);\n  system('ping ' . $o[2]);\n}",
+			[]string{at(5, "php/command-injection")}},
+		{"either operand of or is not enough", "$a = $_GET['a'];\nif (is_numeric($a) || $force) {\n  echo $a;\n}", []string{at(4, xss)}},
+		{"or of failed checks, then exit", "$a = $_GET['a'];\n$b = $_GET['b'];\nif (!is_numeric($a) || !ctype_alnum($b)) {\n  return;\n}\necho $a, $b;", nil},
+		{"a new value forgets the check", "$id = $_GET['id'];\nif (is_numeric($id)) {\n  $id = $_GET['other'];\n  echo $id;\n}", []string{at(5, xss)}},
+		{"a check before a loop that rewrites", "$v = $_GET['v'];\nif (!is_numeric($v)) {\n  exit;\n}\nwhile ($c) {\n  echo $v;\n  $v = $_GET['w'];\n}", []string{at(7, xss)}},
+		{"the copy made after the check is clean", "$id = $_GET['id'];\n$raw = $id;\nif (is_numeric($id)) {\n  $n = $id;\n  echo $n;\n  echo $raw;\n}", []string{at(7, xss)}},
+		{"element of a source", "if (isset($_GET['n']) && is_numeric($_GET['n'])) {\n  echo $_GET['n'];\n  echo $_GET['m'];\n}", []string{at(4, xss)}},
+		{"allow-list", "$pages = ['home', 'about'];\n$p = $_GET['p'];\nif (in_array($p, $pages)) {\n  include \"pages/$p.php\";\n}", nil},
+		{"allow-list chosen by the request", "$p = $_GET['p'];\nif (in_array($p, $_POST['pages'])) {\n  echo $p;\n}", []string{at(4, xss)}},
+		{"equal to a constant", "$p = $_GET['p'];\nif ($p !== 'a.php' && $p != 'b.php') {\n  exit;\n}\ninclude $p;", nil},
+		{"loosely equal to a number", "$p = $_GET['p'];\nif ($p == 1) {\n  echo $p;\n}\nif ($p === 1) {\n  echo $p;\n}", []string{at(4, xss)}},
+		{"switch cases", "$x = $_GET['x'];\nswitch ($x) {\n  case 'a':\n  case 'b':\n    echo $x;\n    break;\n  default:\n    echo $x;\n}", []string{at(9, xss)}},
+		{"check on a case-folded copy", "$ext = $_GET['e'];\nif (strtolower($ext) == 'jpg' || strtoupper($ext) === 'PNG') {\n  echo $ext;\n}\nif (in_array(strtolower($ext), ['gif', 'bmp'])) {\n  echo $ext;\n}\nif (md5($ext) == 'abc') {\n  echo $ext;\n}",
+			[]string{at(10, xss)}},
+		{"a range that lets markup through", "$x = $_GET['x'];\nif (preg_match('/^[.-z]+$/', $x)) {\n  echo $x;\n}\nif (preg_match('/^[A-z]+$/', $x)) {\n  echo $x;\n}", []string{at(4, xss), at(7, xss)}},
+		{"a write to another element keeps the check", "$row = ['id' => $_POST['id']];\nif (is_numeric($row['id'])) {\n  $row['name'] = 'x';\n  echo $row['id'];\n  $row['id'] = $_GET['other'];\n  echo $row['id'];\n}", []string{at(7, xss)}},
+		{"abort ends the request", "$id = $_GET['id'];\nif (!is_numeric($id)) {\n  abort(422);\n}\necho $id;", nil},
+		{"anchored pattern", "$x = $_GET['x'];\nif (preg_match('/^[a-z0-9_-]+$/i', $x)) {\n  echo $x;\n}\nif (preg_match('/^\\d+\\.\\d+$/', $x)) {\n  echo $x;\n}", nil},
+		{"pattern that is not anchored", "$x = $_GET['x'];\nif (preg_match('/[a-z]+/', $x)) {\n  echo $x;\n}\nif (preg_match('/^.*$/', $x)) {\n  echo $x;\n}",
+			[]string{at(4, xss), at(7, xss)}},
+		{"ternary", "$x = $_GET['x'];\necho is_numeric($x) ? $x : 0;\necho is_numeric($x) ? 0 : $x;", []string{at(4, xss)}},
+		{"clean value stored in a source", "$_GET['page'] = 'home';\necho $_GET['page'];\necho $_GET['other'];", []string{at(4, xss)}},
+		{"stored on one path only", "if ($c) {\n  $_GET['page'] = 'home';\n}\necho $_GET['page'];", []string{at(5, xss)}},
+		{"default for a missing or bad value", "if (!isset($_COOKIE['l']) || !in_array($_COOKIE['l'], ['en', 'es'])) {\n  $_COOKIE['l'] = 'en';\n}\necho $_COOKIE['l'];", nil},
+	})
+}
+
+func TestControlFlow(t *testing.T) {
+	run(t, []testCase{
+		{"either branch", "if ($c) {\n  $v = $_GET['q'];\n} else {\n  $v = 'safe';\n}\necho $v;", []string{at(7, xss)}},
+		{"while", "$v = 'safe';\nwhile ($c) {\n  $v = $_GET['q'];\n}\necho $v;", []string{at(6, xss)}},
+		{"switch fall through", "switch ($c) {\n  case 1:\n    $v = $_GET['q'];\n  case 2:\n    echo $v;\n}", []string{at(6, xss)}},
+		{"match", "$v = match ($c) {\n  1 => $_GET['q'],\n  default => 'safe',\n};\necho $v;", []string{at(6, xss)}},
+		{"try and catch", "$v = 'safe';\ntry {\n  $v = $_GET['q'];\n  risky();\n} catch (Exception $e) {\n  echo $v;\n}", []string{at(7, xss)}},
+		{"finally", "try {\n  $v = $_GET['q'];\n} finally {\n  echo $v;\n}", []string{at(5, xss)}},
+		{"unreachable after return", "$v = $_GET['q'];\nreturn;\necho $v;", nil},
+		{"short circuit value", "$v = $_GET['q'] ?: $_GET['r'];\necho $v;", []string{at(3, xss)}},
+		{"sanitized before the loop exit", "$v = $_GET['q'];\ndo {\n  $v = htmlspecialchars($v);\n} while ($c);\necho $v;", nil},
+	})
+}
+
+func TestCallsAreFollowed(t *testing.T) {
+	run(t, []testCase{
+		{"identity", "function id($x) { return $x; }\necho id($_GET['q']);", []string{at(3, xss)}},
+		{"callee sanitizes", "function clean($x) { return htmlspecialchars($x); }\necho clean($_GET['q']);", nil},
+		{"callee returns a source", "function input() { return $_GET['q']; }\necho input();", []string{at(3, xss)}},
+		{"sink inside the callee", "function show($x) {\n  echo $x;\n}\nshow($_GET['q']);", []string{at(3, xss)}},
+		{"sink inside the callee, safe caller", "function show($x) {\n  echo $x;\n}\nshow('hello');", nil},
+		{"only the tainted parameter", "function f($a, $b) { return $b; }\necho f($_GET['q'], 'safe');\necho f('safe', $_GET['q']);", []string{at(4, xss)}},
+		{"two levels", "function inner($x) { return \"<i>$x</i>\"; }\nfunction outer($y) { return inner($y); }\necho outer($_GET['q']);", []string{at(4, xss)}},
+		{"sink two levels down", "function run($sql) {\n  mysqli_query($GLOBALS['db'], $sql);\n}\nfunction find($id) {\n  run(\"SELECT * FROM t WHERE id = $id\");\n}\nfind($_GET['id']);", []string{at(3, sqli)}},
+		{"declared after use", "echo late($_GET['q']);\nfunction late($x) { return $x; }", []string{at(2, xss)}},
+		{"recursion", "function walk($x, $n) {\n  if ($n == 0) { return $x; }\n  return walk($x, $n - 1);\n}\necho walk($_GET['q'], 3);", []string{at(6, xss)}},
+		{"mutual recursion", "function a($x) { return b($x); }\nfunction b($x) { return $c ? $x : a($x); }\necho a($_GET['q']);", []string{at(4, xss)}},
+		{"kinds through a callee", "function esc($x) { return addslashes($x); }\n$v = esc($_GET['q']);\necho $v;\nmysqli_query($db, \"SELECT '$v'\");", []string{at(4, xss)}},
+		{"named argument", "function f($a, $b) { return $b; }\necho f(b: $_GET['q'], a: 'safe');\necho f(b: 'safe', a: $_GET['q']);", []string{at(3, xss)}},
+		{"variadic", "function join_all(...$parts) { return implode(' ', $parts); }\necho join_all('a', 'b', $_GET['q']);", []string{at(3, xss)}},
+		{"static method", "class H {\n  static function wrap($x) { return \"<b>$x</b>\"; }\n}\necho H::wrap($_GET['q']);", []string{at(5, xss)}},
+		{"method on a new object", "class V {\n  function show($x) {\n    echo $x;\n  }\n}\n$v = new V();\n$v->show($_GET['q']);", []string{at(4, xss)}},
+		{"method on this", "class V {\n  function page() {\n    $this->show($_GET['q']);\n  }\n  function show($x) {\n    echo $x;\n  }\n}", []string{at(7, xss)}},
+		{"inherited method", "class Base {\n  function show($x) {\n    echo $x;\n  }\n}\nclass Page extends Base {}\n$p = new Page();\n$p->show($_GET['q']);", []string{at(4, xss)}},
+		{"constructor stores, method prints", "class Greeting {\n  private $name;\n  function __construct($name) { $this->name = $name; }\n  function render() {\n    echo $this->name;\n  }\n}\n$g = new Greeting($_GET['n']);\n$g->render();", []string{at(6, xss)}},
+		{"constructor sanitizes", "class Greeting {\n  private $name;\n  function __construct($name) { $this->name = htmlspecialchars($name); }\n  function render() {\n    echo $this->name;\n  }\n}\n$g = new Greeting($_GET['n']);\n$g->render();", nil},
+		{"promoted constructor parameter", "class Q {\n  function __construct(private string $text) {}\n  function text() { return $this->text; }\n}\n$q = new Q($_GET['q']);\necho $q->text();", []string{at(7, xss)}},
+		{"setter then getter", "class Box {\n  private $v;\n  function set($v) { $this->v = $v; }\n  function get() { return $this->v; }\n}\n$b = new Box();\n$b->set($_GET['q']);\necho $b->get();", []string{at(9, xss)}},
+		{"wrapper around a sink is reported once", "class Db {\n  function query($sql) {\n    return $this->pdo->query($sql);\n  }\n}\nfunction find($db) {\n  $db->query('SELECT ' . $_GET['c']);\n}", []string{at(4, sqli)}},
+		{"closure captures", "$q = $_GET['q'];\n$show = function () use ($q) {\n  echo $q;\n};", []string{at(4, xss)}},
+		{"arrow function captures", "$q = $_GET['q'];\n$f = fn() => print($q);", []string{at(3, xss)}},
+		{"closure captures clean data", "$q = 'safe';\n$show = function () use ($q) {\n  echo $q;\n};", nil},
+		{"typed receiver", "function save(PDO $pdo) {\n  $pdo->exec('DELETE FROM t WHERE id = ' . $_GET['id']);\n}", []string{at(3, sqli)}},
+		{"receiver of another class", "class Logger {\n  function query($x) { return 1; }\n}\nfunction f(Logger $log) {\n  $log->query($_GET['q']);\n}", nil},
+	})
+}
+
+func TestFlowsAcrossFiles(t *testing.T) {
+	lib := "<?php\nfunction render_title($t) {\n  echo \"<h1>$t</h1>\";\n}\nfunction current_user() { return $_COOKIE['user']; }\n"
+	page := "<?php\nrender_title($_GET['title']);\necho current_user();\n"
+	got := summarize(analyze(t, page, lib))
+	want := []string{"a.php:3 " + xss, "b.php:3 " + xss}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// program analyzes several files and compares the findings. The first
+// source is a.php, the second b.php, and so on; directories are part of the
+// names given in paths.
+func program(t *testing.T, want []string, sources ...string) {
+	t.Helper()
+	got := summarize(analyze(t, sources...))
+	sort.Strings(want)
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestIncludesShareVariables(t *testing.T) {
+	t.Run("the included file sees the variables of the includer", func(t *testing.T) {
+		program(t, []string{"b.php:2 " + xss},
+			"<?php\n$title = $_GET['t'];\nrequire 'b.php';\n",
+			"<?php\necho \"<h1>$title</h1>\";\n")
+	})
+	t.Run("the includer sees the variables of the included file", func(t *testing.T) {
+		program(t, []string{"a.php:3 " + xss},
+			"<?php\ninclude __DIR__ . '/b.php';\necho $html;\n",
+			"<?php\n$html .= '<pre>' . $_GET['name'] . '</pre>';\n")
+	})
+	t.Run("a path that ends in a variable is resolved by its directory", func(t *testing.T) {
+		program(t, []string{"app/index.php:3 " + xss},
+			"@app/index.php\n<?php\nrequire_once ROOT . \"pages/source/{$level}\";\necho $html;\n",
+			"@app/pages/source/low.php\n<?php\n$html = $_GET['name'];\n",
+			"@app/pages/source/high.php\n<?php\n$html = htmlspecialchars($_GET['name']);\n",
+			"@app/pages/other.php\n<?php\n$html = $_GET['other'];\n")
+	})
+	t.Run("a path with a variable in the middle", func(t *testing.T) {
+		program(t, []string{"index.php:3 " + xss},
+			"@index.php\n<?php\ninclude 'pages/' . $page . '.php';\necho $body;\n",
+			"@pages/home.php\n<?php\n$body = $_GET['q'];\n",
+			"@pages/admin/home.php\n<?php\n$body = $_GET['other'];\n",
+			"@other/home.php\n<?php\n$body = $_GET['other'];\n")
+	})
+	t.Run("an include inside a function", func(t *testing.T) {
+		program(t, []string{"a.php:4 " + xss, "tpl.php:2 " + xss},
+			"<?php\nfunction render($title) {\n  include 'tpl.php';\n  echo $x;\n}\nrender($_GET['t']);\n",
+			"@tpl.php\n<?php\necho $_GET['direct'];\n$x = $_POST['x'];\n")
+	})
+	t.Run("a relative path is resolved against the including file", func(t *testing.T) {
+		program(t, []string{"one/index.php:3 " + xss},
+			"@one/index.php\n<?php\nrequire 'lib.php';\necho $v;\n",
+			"@one/lib.php\n<?php\n$v = $_GET['v'];\n",
+			"@two/index.php\n<?php\nrequire 'lib.php';\necho $v;\n",
+			"@two/lib.php\n<?php\n$v = 'safe';\n")
+	})
+	t.Run("a shared file does not carry variables from one page to another", func(t *testing.T) {
+		program(t, []string{"one.php:4 " + xss},
+			"@one.php\n<?php\n$html = $_GET['q'];\nrequire 'lib.php';\necho $html;\n",
+			"@two.php\n<?php\n$html = 'safe';\nrequire 'lib.php';\necho $html;\n",
+			"@lib.php\n<?php\n$ready = true;\n")
+	})
+	t.Run("a shared file gives each page back only its own data", func(t *testing.T) {
+		program(t, []string{"one.php:4 " + xss},
+			"@one.php\n<?php\n$html = $_GET['q'];\nrequire 'lib.php';\necho $html, $box;\n",
+			"@two.php\n<?php\n$html = 'safe';\nrequire 'lib.php';\necho $html, $box;\n",
+			"@lib.php\n<?php\nif (!isset($html)) {\n  $html = '';\n}\n$box = \"<div>$html</div>\";\n")
+	})
+	t.Run("a file that is not included shares nothing", func(t *testing.T) {
+		program(t, nil,
+			"<?php\necho $html;\n",
+			"<?php\n$html = $_GET['name'];\n")
+	})
+	t.Run("an include that fixes nothing is not followed", func(t *testing.T) {
+		program(t, nil,
+			"<?php\ninclude $page;\necho $html;\n",
+			"<?php\n$html = $_GET['name'];\n")
+	})
+	t.Run("includes that form a cycle", func(t *testing.T) {
+		program(t, []string{"a.php:3 " + xss, "b.php:3 " + xss},
+			"<?php\ninclude 'b.php';\necho $x;\n$y = $_GET['y'];\n",
+			"<?php\ninclude 'a.php';\necho $y;\n$x = $_GET['x'];\n")
+	})
+	t.Run("a global read in a function", func(t *testing.T) {
+		program(t, []string{"a.php:5 " + xss},
+			"<?php\n$banner = $_GET['b'];\nfunction show() {\n  global $banner;\n  echo $banner;\n}\n")
+	})
+}
+
+func TestLaravel(t *testing.T) {
+	controller := func(body string) string {
+		return "@app/Http/Controllers/UserController.php\n<?php\nnamespace App\\Http\\Controllers;\n" +
+			"use Illuminate\\Http\\Request;\nuse Illuminate\\Support\\Facades\\DB;\n" +
+			"class UserController extends Controller {\n" + body + "\n}\n"
+	}
+	const file = "app/Http/Controllers/UserController.php"
+	view := func(name, body string) string { return "@resources/views/" + name + ".php\n" + body }
+
+	t.Run("request input reaches raw SQL", func(t *testing.T) {
+		program(t, []string{file + ":8 " + sqli}, controller(
+			"  public function index(Request $request) {\n    $name = $request->input('name');\n"+
+				"    return DB::select(\"SELECT * FROM users WHERE name = '$name'\");\n  }"))
+	})
+	t.Run("bound parameters are safe", func(t *testing.T) {
+		program(t, nil, controller(
+			"  public function index(Request $request) {\n    $name = $request->input('name');\n"+
+				"    return DB::select('SELECT * FROM users WHERE name = ?', [$name]);\n  }"))
+	})
+	t.Run("whereRaw on a builder", func(t *testing.T) {
+		program(t, []string{file + ":7 " + sqli}, controller(
+			"  public function index(Request $request) {\n"+
+				"    return User::query()->whereRaw('age > ' . $request->query('age'))->get();\n  }"))
+	})
+	t.Run("where binds its value", func(t *testing.T) {
+		program(t, nil, controller(
+			"  public function index(Request $request) {\n"+
+				"    return User::where('name', $request->input('name'))->orderByRaw('id desc')->get();\n  }"))
+	})
+	t.Run("request property", func(t *testing.T) {
+		program(t, []string{file + ":7 " + sqli}, controller(
+			"  public function index(Request $request) {\n"+
+				"    DB::statement(\"DELETE FROM t WHERE id = {$request->id}\");\n  }"))
+	})
+	t.Run("route parameter", func(t *testing.T) {
+		program(t, []string{file + ":7 " + sqli}, controller(
+			"  public function show($slug) {\n"+
+				"    return DB::select(\"SELECT * FROM posts WHERE slug = '$slug'\");\n  }"))
+	})
+	t.Run("only public actions are routed to", func(t *testing.T) {
+		program(t, []string{file + ":7 " + sqli, file + ":22 " + sqli}, controller(
+			"  public function show($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
+				"  private function helper($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
+				"  protected function other($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
+				"  public static function make($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
+				"  public function typed(?int $a, User|null $u, int|float $n, ?string $s) {\n    return DB::select(\"SELECT $a $u $n\");\n  }\n"+
+				"  public function union(string|int $id) {\n    return DB::select(\"SELECT $id\");\n  }"))
+	})
+	t.Run("allow-list kept in a property", func(t *testing.T) {
+		program(t, nil, controller(
+			"  private $sortable = ['name', 'email'];\n  public function index(Request $request) {\n    $sort = $request->query('sort');\n"+
+				"    if (!in_array($sort, $this->sortable)) {\n      abort(400);\n    }\n"+
+				"    return User::query()->orderByRaw($sort)->get();\n  }"))
+	})
+	t.Run("numeric route parameter", func(t *testing.T) {
+		program(t, nil, controller(
+			"  public function show(int $id) {\n"+
+				"    return DB::select(\"SELECT * FROM posts WHERE id = $id\");\n  }"))
+	})
+	t.Run("helper function", func(t *testing.T) {
+		program(t, []string{file + ":7 " + xss}, controller(
+			"  public function show() {\n"+
+				"    return response('<h1>' . request('title') . '</h1>');\n  }"))
+	})
+	t.Run("view data printed raw", func(t *testing.T) {
+		program(t, []string{"resources/views/users/show.php:2 " + xss},
+			controller("  public function show(Request $request) {\n"+
+				"    return view('users.show', ['bio' => $request->input('bio'), 'id' => 7]);\n  }"),
+			view("users/show", "<h1><?= $id ?></h1>\n<p><?= $bio ?></p>\n<p><?= e($bio) ?></p>\n"))
+	})
+	t.Run("view data through compact and with", func(t *testing.T) {
+		program(t, []string{"resources/views/a.php:1 " + xss, "resources/views/b.php:1 " + xss},
+			controller("  public function a(Request $request) {\n    $bio = $request->input('bio');\n"+
+				"    return view('a', compact('bio'));\n  }\n"+
+				"  public function b(Request $request) {\n"+
+				"    return view('b')->with('title', $request->input('t'))->with(['n' => 1]);\n  }"),
+			view("a", "<p><?= $bio ?></p>\n"),
+			view("b", "<p><?= $title ?></p>\n<p><?= $n ?></p>\n"))
+	})
+	t.Run("a view only sees the keys it is given", func(t *testing.T) {
+		program(t, nil,
+			controller("  public function show(Request $request) {\n    $bio = $request->input('bio');\n"+
+				"    return view('users.show', ['name' => 'x']);\n  }"),
+			view("users/show", "<p><?= $bio ?></p>\n"))
+	})
+}
+
+func TestTraceExplainsTheFlow(t *testing.T) {
+	src := "<?php\nfunction wrap($x) {\n  return \"<b>$x</b>\";\n}\n$name = $_GET['name'];\n$html = wrap($name);\necho $html;\n"
+	findings := analyze(t, src)
+	if len(findings) != 1 {
+		t.Fatalf("got %d findings, want 1", len(findings))
+	}
+	f := findings[0]
+	if f.Message != "Untrusted data from `$_GET[\"name\"]` reaches `echo`" {
+		t.Errorf("message: %s", f.Message)
+	}
+	var got []string
+	for _, s := range f.Trace {
+		got = append(got, fmt.Sprintf("%d: %s", s.Location.Start.Line, s.Message))
+	}
+	want := []string{
+		"5: user input enters through `$_GET[\"name\"]`",
+		"6: returned by `wrap()`",
+		"6: assigned to `$html`",
+		"7: reaches `echo`",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("trace:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestTraceGoesIntoTheCallee(t *testing.T) {
+	src := "<?php\nfunction show($msg) {\n  $html = \"<p>$msg</p>\";\n  echo $html;\n}\nshow($_POST['m']);\n"
+	findings := analyze(t, src)
+	if len(findings) != 1 {
+		t.Fatalf("got %d findings, want 1", len(findings))
+	}
+	var got []string
+	for _, s := range findings[0].Trace {
+		got = append(got, fmt.Sprintf("%d: %s", s.Location.Start.Line, s.Message))
+	}
+	want := []string{
+		"6: user input enters through `$_POST[\"m\"]`",
+		"6: passed to `show()`",
+		"3: assigned to `$html`",
+		"4: reaches `echo`",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("trace:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestResultsAreDeterministic(t *testing.T) {
+	src := "<?php\nfunction a($x) { return b($x) . $x; }\nfunction b($x) { return $x ? a($x) : $_GET['z']; }\n" +
+		"$v = [$_GET['a'], $_POST['b'], $_COOKIE['c']];\nforeach ($v as $k => $i) { echo a($i), $$k; }\nextract($_REQUEST);\necho $q;\n"
+	first := fmt.Sprintf("%+v", analyze(t, src))
+	for range 20 {
+		if again := fmt.Sprintf("%+v", analyze(t, src)); again != first {
+			t.Fatalf("two runs differ:\n%s\n%s", first, again)
+		}
+	}
+}
+
+// TestMetamorphic checks that rewriting a program without changing what it
+// does leaves the answer alone: a flow written in one statement, through
+// variables, through functions, through an array or through an object is
+// the same flow, and a value made safe stays safe along every one of them.
+func TestClosuresAreCalled(t *testing.T) {
+	run(t, []testCase{
+		{"sink inside the closure", "$show = function ($v) {\n  echo $v;\n};\n$show($_GET['q']);\n$show('safe');", []string{at(3, xss)}},
+		{"sanitizer inside the closure", "$clean = function ($v) {\n  return htmlspecialchars($v);\n};\necho $clean($_GET['q']);", nil},
+		{"captured value", "$q = $_GET['q'];\n$get = fn() => $q;\necho $get();", []string{at(4, xss)}},
+		{"captured by use", "$q = $_GET['q'];\n$show = function () use ($q) {\n  echo $q;\n};\n$show();", []string{at(4, xss)}},
+		{"called where it is created", "echo (function ($v) {\n  return intval($v);\n})($_GET['q']);\necho (fn($v) => $v)($_GET['q']);", []string{at(5, xss)}},
+		{"a variable that holds two closures", "$f = function ($v) {\n  return intval($v);\n};\nif ($c) {\n  $f = function ($v) {\n    return $v;\n  };\n}\necho $f($_GET['q']);", []string{at(10, xss)}},
+		{"a parameter is any callable", "function apply($f, $v) {\n  return $f($v);\n}\necho apply('strtoupper', $_GET['q']);", []string{at(5, xss)}},
+	})
+}
+
+func TestMetamorphic(t *testing.T) {
+	sources := []string{"$_GET['a']", "$_POST['b']", "$_COOKIE['c']"}
+	sinks := []struct {
+		rule, stmt, safe string // stmt uses the value <V>; safe makes the value <X> harmless for the rule
+	}{
+		{xss, "echo <V>;", "htmlspecialchars(<X>)"},
+		{sqli, "mysqli_query($db, \"SELECT * FROM t WHERE c = '\" . <V> . \"'\");", "intval(<X>)"},
+		{"php/command-injection", "system('ls ' . <V>);", "escapeshellarg(<X>)"},
+	}
+	// Each shape is a program around a source and a sink statement that
+	// reads the variable $v.
+	shapes := []struct {
+		name string
+		code string
+	}{
+		{"direct", "$v = <SRC>;\n<SINK>"},
+		{"copies", "$a = <SRC>;\n$b = $a;\n$v = $b;\n<SINK>"},
+		{"concatenation", "$v = 'x' . <SRC> . 'y';\n<SINK>"},
+		{"interpolation", "$a = <SRC>;\n$v = \"x {$a} y\";\n<SINK>"},
+		{"ternary", "$v = $c ? <SRC> : 'x';\n<SINK>"},
+		{"branches", "if ($c) {\n  $v = <SRC>;\n} else {\n  $v = 'x';\n}\n<SINK>"},
+		{"loop", "$v = '';\nforeach ($list as $item) {\n  $v .= <SRC>;\n}\n<SINK>"},
+		{"array element", "$data = ['k' => <SRC>, 'other' => 1];\n$v = $data['k'];\n<SINK>"},
+		{"function returns it", "function pass($p) {\n  return $p;\n}\n$v = pass(<SRC>);\n<SINK>"},
+		{"function in a function", "function inner($p) {\n  return $p;\n}\nfunction outer($p) {\n  return inner($p);\n}\n$v = outer(<SRC>);\n<SINK>"},
+		{"sink in a function", "function run($v, $db) {\n  <SINK>\n}\nrun(<SRC>, $db);"},
+		{"object property", "class Box {\n  public $value;\n}\n$box = new Box();\n$box->value = <SRC>;\n$v = $box->value;\n<SINK>"},
+		{"constructor and getter", "class Holder {\n  private $value;\n  function __construct($value) {\n    $this->value = $value;\n  }\n  function get() {\n    return $this->value;\n  }\n}\n$h = new Holder(<SRC>);\n$v = $h->get();\n<SINK>"},
+		{"static method", "class Util {\n  static function pass($p) {\n    return $p;\n  }\n}\n$v = Util::pass(<SRC>);\n<SINK>"},
+		{"closure", "$pass = function ($p) {\n  return $p;\n};\n$v = $pass(<SRC>);\n<SINK>"},
+		{"arrow function with capture", "$a = <SRC>;\n$get = fn() => $a;\n$v = $get();\n<SINK>"},
+		{"by-value default", "function orDefault($p = 'x') {\n  return $p;\n}\n$v = orDefault(<SRC>);\n<SINK>"},
+	}
+	for _, shape := range shapes {
+		for _, sink := range sinks {
+			for _, source := range sources {
+				name := shape.name + "/" + strings.TrimPrefix(sink.rule, "php/") + "/" + source
+				build := func(value string) string {
+					code := strings.ReplaceAll(shape.code, "<SINK>", strings.ReplaceAll(sink.stmt, "<V>", "$v"))
+					return "<?php\n" + strings.ReplaceAll(code, "<SRC>", value)
+				}
+				t.Run(name, func(t *testing.T) {
+					found := analyze(t, build(source))
+					if len(found) != 1 || found[0].RuleID != sink.rule {
+						t.Errorf("tainted: got %v, want one %s\n%s", summarize(found), sink.rule, build(source))
+					}
+					if len(found) == 1 && len(found[0].Trace) < 2 {
+						t.Errorf("tainted: the trace has %d steps, want at least the source and the sink", len(found[0].Trace))
+					}
+					safe := build(strings.ReplaceAll(sink.safe, "<X>", source))
+					if found := analyze(t, safe); len(found) != 0 {
+						t.Errorf("made safe: got %v, want nothing\n%s", summarize(found), safe)
+					}
+				})
+			}
+		}
+	}
+}

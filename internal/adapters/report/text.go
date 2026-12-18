@@ -33,6 +33,10 @@ func (Text) Report(w io.Writer, r app.Result) error {
 		if f.Snippet != "" {
 			fmt.Fprintf(out, "    %s\n", printable(f.Snippet))
 		}
+		for i, step := range f.Trace {
+			fmt.Fprintf(out, "      %d. %s:%d  %s\n", i+1, printable(step.Location.Path), step.Location.Start.Line,
+				printable(step.Message))
+		}
 	}
 	if len(r.Findings) > 0 {
 		fmt.Fprintln(out)
@@ -50,6 +54,20 @@ func WriteStats(w io.Writer, s app.Stats) error {
 	fmt.Fprintf(out, "files with syntax errors: %d\n", s.FilesWithSyntaxErrors)
 	fmt.Fprintf(out, "ERROR nodes:              %d\n", s.ErrorNodes)
 	fmt.Fprintf(out, "MISSING nodes:            %d\n", s.MissingNodes)
+	fmt.Fprintf(out, "functions lowered:        %d\n", s.Functions)
+	if s.Functions > 0 {
+		clean := s.Functions - s.FunctionsWithOpaque
+		fmt.Fprintf(out, "  fully modelled:         %d (%.1f%%)\n", clean, 100*float64(clean)/float64(s.Functions))
+		fmt.Fprintf(out, "  opaque instructions:    %d\n", s.OpaqueInstructions)
+	}
+	if s.Taint.Functions > 0 {
+		fmt.Fprintf(out, "functions analyzed:       %d\n", s.Taint.Functions)
+		fmt.Fprintf(out, "  analysis runs:          %d\n", s.Taint.Analyses)
+		fmt.Fprintf(out, "  calls resolved:         %d\n", s.Taint.SummaryHits)
+		fmt.Fprintf(out, "  not converged:          %d\n", s.Taint.NotSolved+s.Taint.NotSettled)
+	}
+	fmt.Fprintf(out, "findings suppressed:      %d\n", s.Suppressed)
+	fmt.Fprintf(out, "findings in baseline:     %d\n", s.Baselined)
 	fmt.Fprintf(out, "skipped:                  %d\n", len(s.Skipped))
 	for _, k := range s.Skipped {
 		fmt.Fprintf(out, "  %s: %s\n", printable(k.Path), printable(k.Reason))

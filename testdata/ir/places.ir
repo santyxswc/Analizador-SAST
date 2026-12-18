@@ -1,0 +1,46 @@
+# 0 func {main}():
+b0:
+  $a["x"]["y"] = 1
+  $a[] = 2
+  $a[$k][] = 3
+  $o->p = 4
+  $o->p->q["r"] = 5
+  $o->{$dynamic} = 6
+  t0 = concat("computed", $n)
+  $o->{t0} = 7
+  Config::$items["key"] = 8
+  self::$count = 9
+  $class::$shared = 10
+  t1 = call make()
+  t1["k"] = 11
+  t2 = call make()
+  t2->field = 12
+  t3 = call make()
+  t4 = concat($a["x"]["y"], $o->p->q, Config::$items["key"], t3["k"])
+  $read = t4
+  $alias =& $a["x"]
+  $ref =& $o->p
+  t5 = call create()
+  $fresh = t5
+  var-write variable($name, 13)
+  t6 = concat("prefix_", $name)
+  var-write variable(t6, 14)
+  t7 = var-read($name)
+  t8 = concat("prefix_", $name)
+  t9 = var-read(t8)
+  t10 = concat(t7, t9)
+  $value = t10
+  return
+
+# 1 func counters():
+b0:
+  global $total
+  global $log
+  static $calls = 0
+  static $cache
+  t0 = $calls
+  t1 = $calls + 1
+  $calls = t1
+  unset($cache["old"], $log)
+  t2 = $GLOBALS["total"] + $calls
+  return t2

@@ -2,11 +2,11 @@
 
 [English](README.md) | **Español**
 
-Análisis de taint interprocedimental para PHP y Laravel, distribuido como un único binario de Go.
+Análisis de taint interprocedimental para PHP y Laravel, distribuido como un único binario de Go, con salida SARIF.
 
 El nombre viene del análisis de taint: un *sink* (sumidero) es la función peligrosa a la que nunca debe llegar un dato no confiable.
 
-> **Estado: pre-alfa.** Ya funciona la primera rebanada de punta a punta: el escáner recorre un proyecto, analiza cada archivo PHP y reporta datos de la petición que se escriben directamente en la respuesta, en texto o SARIF. El motor de taint todavía no está; la [hoja de ruta](#hoja-de-ruta) muestra qué llega en cada release.
+> **Estado: pre-1.0.** Hoy sigue datos no confiables entre funciones, métodos y archivos, entiende Laravel y Blade, reporta siete tipos de falla con su traza completa y se integra a CI con SARIF y una GitHub Action. Las reglas y la salida todavía pueden cambiar antes de la 1.0.
 
 ## Pruébalo
 
@@ -14,87 +14,218 @@ Para compilar necesitas Go y un compilador de C, porque el parser se enlaza con 
 
 ```console
 $ go build -o sink-php ./cmd/sink-php
-$ ./sink-php scan testdata/cases
-testdata/cases/xss_direct.php:4:6: Value read from $_GET is written to the HTML response without escaping. [php/reflected-xss]
-    echo $_GET['q']; // expect: php/reflected-xss
-...
-14 findings in 3 files
+```
+
+Toma un archivo pequeño, `demo.php`:
+
+```php
+<?php
+function find_user($db, $name) {
+    return mysqli_query($db, "SELECT * FROM users WHERE name = '" . $name . "'");
+}
+$db = mysqli_connect('localhost', 'app', 'secret', 'shop');
+find_user($db, $_GET['name']);
+```
+
+```console
+$ ./sink-php scan demo.php
+demo.php:3:12: Untrusted data from `$_GET["name"]` reaches `mysqli_query()` [php/sql-injection]
+    return mysqli_query($db, "SELECT * FROM users WHERE name = '" . $name . "'");
+      1. demo.php:6  user input enters through `$_GET["name"]`
+      2. demo.php:6  passed to `find_user()`
+      3. demo.php:3  reaches `mysqli_query()`
+
+1 finding in 1 file
+```
+
+El hallazgo está en el sumidero y la traza numerada regresa hasta la fuente, pasando por la llamada.
+
+El código de salida es 0 cuando no se reporta nada, 1 cuando hay hallazgos y 2 cuando el escaneo no pudo ejecutarse. Otras opciones:
+
+```console
 $ ./sink-php scan --format sarif -o results.sarif --stats ruta/al/proyecto
 ```
 
-El código de salida es 0 cuando no se reporta nada, 1 cuando hay hallazgos y 2 cuando el escaneo no pudo ejecutarse. `--stats` imprime cuántos archivos se analizaron y cuántos tenían sintaxis que el parser no entendió.
+`--format sarif` escribe SARIF 2.1.0, `-o` guarda el reporte en un archivo y `--stats` imprime estadísticas del análisis en la salida de error. `--fail-on high` deja el código de salida 1 solo para hallazgos de severidad alta o crítica; el reporte sigue listando todos los hallazgos. `--no-suppressions` reporta los hallazgos que silencian los comentarios `sink-php:ignore`, útil cuando escaneas un cambio de otra persona. Se escanean los archivos que terminan en `.php`, `.phtml`, `.inc`, `.php3`, `.php4`, `.php5` y `.php7`. No se entra en los enlaces simbólicos ni en los directorios `vendor` y `node_modules`. La salida de error indica cuántas rutas se omitieron y `--stats` las lista. Ejecuta `./sink-php scan --help` para ver el resto.
 
-## Qué es
+## Qué encuentra
 
-sink-php es una herramienta de línea de comandos de análisis estático (SAST). Sigue los datos controlados por el usuario desde donde entran al programa (fuentes) hasta las funciones peligrosas que pueden alcanzar (sumideros), entre funciones y entre archivos, y reporta:
+```console
+$ ./sink-php rules list
+php/sql-injection                CWE-89   SQL injection
+php/reflected-xss                CWE-79   Reflected cross-site scripting
+php/command-injection            CWE-78   OS command injection
+php/file-inclusion               CWE-98   File inclusion
+php/path-traversal               CWE-22   Path traversal
+php/code-injection               CWE-94   Code injection
+php/unsafe-deserialization       CWE-502  Unsafe deserialization
+```
 
-- Inyección SQL (CWE-89)
-- Cross-site scripting reflejado (CWE-79)
+Cada hallazgo lleva su traza, desde la fuente y por cada paso de propagación hasta el sumidero.
 
-Cada hallazgo lleva su traza completa, desde la fuente y por cada paso de propagación hasta el sumidero, y se emite en SARIF para que GitHub Code Scanning muestre el camino.
+## Qué entiende
+
+- **Entre piezas de código.** Funciones, métodos y llamadas estáticas, dentro de un archivo y entre archivos. Se siguen `include` y `require` cuando la ruta es constante o tiene un directorio constante.
+- **Tipos de taint.** Un valor puede ser seguro para HTML y seguir siendo peligroso para SQL. `htmlspecialchars` limpia el tipo HTML y deja el tipo SQL; `intval` limpia ambos.
+- **Sanitizadores.** Las funciones de escape y de conversión limpian los tipos que protegen. Las consultas preparadas no son sanitizadores: concatenar dentro de `prepare()` sigue siendo inyección.
+- **Guardas de validación.** En la rama donde pasó una verificación, el valor se trata como seguro: `is_numeric` y las demás verificaciones de tipo, `in_array` contra una lista de confianza, una expresión regular anclada, la comparación con constantes.
+- **Campos.** Los elementos de arreglos y las propiedades de objetos se siguen un nivel de profundidad.
+- **Laravel.** Entrada de la petición, SQL crudo en `DB::` y los métodos `*Raw` del query builder, parámetros de acciones de controladores y los datos que se pasan a las vistas.
+- **Blade.** Las plantillas se traducen a PHP línea por línea, así que `{!! !!}` se rastrea hasta la petición que produjo el valor.
+
+Un ejemplo de Laravel de `testdata/cases/laravel_app`:
+
+```php
+// ProfileController.php
+return view('profile.show', ['bio' => $request->input('bio')]);
+```
+
+```blade
+{{-- show.blade.php --}}
+<div class="bio">{!! $bio !!}</div>
+```
+
+```console
+$ ./sink-php scan testdata/cases/laravel_app
+...
+testdata/cases/laravel_app/resources/views/profile/show.blade.php:6:28: Untrusted data from `->input()` reaches `echo` [php/reflected-xss]
+    <div class="bio">{!! $bio !!}</div> {{-- expect: php/reflected-xss --}}
+      1. testdata/cases/laravel_app/app/Http/Controllers/ProfileController.php:17  user input is returned by `->input()`
+      2. testdata/cases/laravel_app/resources/views/profile/show.blade.php:6  reaches `echo`
+```
+
+## Usarlo en un proyecto
+
+**Silenciar un hallazgo.** Pon un comentario en la línea del hallazgo o en la anterior. La razón después de `--` es para quien lea:
+
+```php
+// sink-php:ignore php/sql-injection -- the table name comes from a constant list
+```
+
+Sin ids de regla silencia todas las reglas de esa línea. `--no-suppressions` ignora estos comentarios.
+
+**Reportar solo hallazgos nuevos.** Pasa el reporte SARIF de un escaneo anterior:
+
+```console
+$ ./sink-php scan --format sarif -o old.sarif .
+$ ./sink-php scan --baseline old.sarif .
+```
+
+Los hallazgos que ya están en la línea base no se reportan. Las huellas (fingerprints) no dependen del número de línea, así que un hallazgo que cambió de lugar se sigue reconociendo.
+
+**Agregar reglas del proyecto.** `--rules dir` carga archivos de reglas además de los incluidos y se puede repetir. Un sumidero propio:
+
+```yaml
+version: 1
+sinks:
+  - id: app.run-report
+    function: run_report
+    arg: 0
+    kind: sql
+```
+
+Valida los archivos con `./sink-php rules validate ruta/a/reglas`, que reporta el primer problema como `archivo:línea:columna`. Los paquetes de `rules/` muestran las demás entradas: fuentes, sanitizadores y guardas.
+
+**GitHub Action.** Compila el analizador en el runner, escanea el repositorio y sube el SARIF a code scanning. Fija un commit o una etiqueta, no una rama.
+
+```yaml
+name: sink-php
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: santyxswc/sink-php@<commit-o-etiqueta>
+```
+
+Entradas: `path` (por defecto `.`), `rules` (directorio de reglas del proyecto), `sarif` (ruta del reporte, por defecto `sink-php.sarif`), `upload` (por defecto `true`) y `fail-on` (`any`, `low`, `medium`, `high` o `critical`; el valor por defecto, `none`, nunca hace fallar el paso). Salidas: `sarif` y `findings`, el número de hallazgos.
 
 ## Por qué otro analizador
 
-- CodeQL, el motor del análisis de código nativo de GitHub, no soporta PHP.
+- CodeQL, el motor detrás del code scanning nativo de GitHub, no soporta PHP.
 - Semgrep Community Edition limita el seguimiento de taint a una sola función.
-- Psalm hace análisis de taint de programa completo para PHP y es la referencia contra la que se mide este proyecto.
+- Psalm hace análisis de taint de programa completo para PHP y es la referencia con la que se mide este proyecto.
 
-sink-php no pretende ser el primero. Sus objetivos son más acotados:
+sink-php no pretende ser el primero. Sus metas son más acotadas:
 
-- Un solo binario, sin runtime de PHP ni instalación con Composer para escanear un proyecto.
-- Un modelo de Laravel que conecta los controladores con las vistas Blade, de modo que `{!! $name !!}` se rastrea hasta la petición que lo produjo.
-- Hallazgos que se explican solos: el camino completo de la fuente al sumidero, en la terminal y en Code Scanning.
+- Un solo binario, sin runtime de PHP ni instalación de Composer para escanear un proyecto.
+- Un modelo de Laravel que conecta controladores con vistas Blade, de modo que `{!! $name !!}` se rastrea hasta la petición que lo produjo.
+- Hallazgos que se explican solos: la ruta completa de la fuente al sumidero, en la terminal y en Code Scanning.
 - Un benchmark reproducible que publica dónde falla la herramienta, no solo dónde acierta.
 
 ## Cómo funciona
 
 ```mermaid
 flowchart LR
-    A[Archivos PHP y Blade] --> B[Frontend<br/>tree-sitter]
+    A[Archivos PHP y Blade] --> B[Frontend<br/>tree-sitter,<br/>Blade a PHP]
     B --> C[IR de tres direcciones]
     C --> D[CFG por función]
-    D --> E[Símbolos y<br/>grafo de llamadas]
-    E --> F[Motor de taint<br/>resúmenes y punto fijo]
-    R[Reglas YAML] --> F
-    F --> G[Filtros<br/>supresiones, baseline, severidad]
-    G --> H[SARIF, JSON, texto]
+    D --> E[Motor de taint<br/>resúmenes, grafo de llamadas,<br/>includes]
+    R[Reglas YAML] --> E
+    E --> F[Filtros<br/>supresiones, línea base]
+    F --> G[Texto y SARIF]
 ```
 
 Las decisiones que dan forma al análisis:
 
-- **El taint tiene tipos.** Un valor está contaminado para `sql`, para `html` o para ambos. `htmlspecialchars` limpia `html` y deja `sql`; `intval` limpia los dos. Una sola marca de "sanitizado" dejaría pasar `htmlspecialchars($_GET['q'])` dentro de una consulta SQL.
-- **Los sumideros son posiciones de argumento.** En `prepare($sql)` la cadena de la consulta es sumidero y los parámetros enlazados no. Las consultas preparadas no son sanitizadores: concatenar dentro de `prepare()` sigue siendo inyección.
-- **Resúmenes de función.** Cada función se resume una vez (qué parámetro llega a qué sumidero o al valor de retorno) y el resumen se aplica en cada sitio de llamada, de abajo hacia arriba sobre el grafo de llamadas.
-- **Blade se compila a PHP.** Las plantillas se bajan a PHP conservando los números de línea y las analiza el mismo pipeline. Cada vista se convierte en una función cuyos parámetros son los datos pasados a `view()`.
-- **Las reglas son datos.** Fuentes, sumideros y sanitizadores viven en YAML. Agregar un CWE no debería requerir tocar el motor.
+- **El taint tiene tipos.** Un valor puede estar contaminado para `sql`, para `html` o para ambos. `htmlspecialchars` limpia `html` y deja `sql`; `intval` limpia ambos. Una sola bandera de "saneado" pasaría por alto `htmlspecialchars($_GET['q'])` dentro de una consulta SQL.
+- **Los sumideros son posiciones de argumento.** En `prepare($sql)` la cadena de la consulta es un sumidero y los parámetros enlazados no.
+- **Resúmenes de funciones.** Cada función se resume una vez (qué parámetro llega a qué sumidero o al valor de retorno) y el resumen se aplica en cada llamada, de abajo hacia arriba en el grafo de llamadas.
+- **Blade se compila a PHP.** Las plantillas se bajan a PHP conservando los números de línea y las analiza el mismo flujo. Una vista se analiza como código de nivel de archivo que recibe como variables las claves de los datos pasados a `view()`.
+- **Las reglas son datos.** Fuentes, sumideros, sanitizadores y guardas viven en YAML. Agregar un CWE no debería requerir tocar el motor.
+
+## Resultados
+
+Cada hallazgo en DVWA se revisó a mano. La precisión, la cobertura (recall) y la causa de cada fallo se publican en [docs/evaluation.md](docs/evaluation.md). En rendimiento, el código fuente del framework Laravel (3.212 archivos, unas 590.000 líneas) se escanea en unos 3 segundos con unos 680 MB en un portátil de 16 núcleos, con 0 hallazgos.
+
+El analizador también se ejecuta sobre ocho vulnerabilidades publicadas y corregidas de proyectos PHP de código abierto: Pheditor, PrivateBin, YOURLS, Codiad, TorrentPier (dos), MantisBT y Admidio. El flujo del aviso se reporta en las 8 versiones vulnerables. En 1 de ellas (MantisBT) se reporta por una razón equivocada y en 1 (Codiad) lleva el nombre de otra fuente. La versión corregida queda en silencio en ese flujo en 4 de 8; en las otras cuatro falla porque la corrección es una comprobación dentro de una función del programa, o porque no se distinguen los campos de un objeto ni los nombres de variable calculados en ejecución. Los casos se eligieron entre fallos que el analizador podía alcanzar, así que estas cifras describen flujos que debe manejar y no estiman su cobertura (recall). Las reproducciones se ejecutan como pruebas y el corpus da la causa de cada fallo: [testdata/cves/README.md](testdata/cves/README.md).
+
+## Limitaciones
+
+sink-php no es sólido (sound) ni pretende serlo. Cero hallazgos no significa que el código sea seguro. Vacíos conocidos:
+
+- No hay flujos de segundo orden: los datos leídos de una base de datos, una sesión o un archivo no son una fuente.
+- No analiza XSS en el DOM ni JavaScript.
+- No se siguen el contexto HTML ni el contexto de comillas en SQL. Un valor escapado para una cadena entre comillas y luego usado sin comillas se trata como seguro.
+- No entiende la validación hecha mediante variables auxiliares ni validadores definidos por el usuario.
+- Las funciones dinámicas se aproximan: `$$x`, `eval`, reflexión, llamadas dinámicas e includes sin directorio constante.
+- No se siguen referencias ni alias (`&$x`).
+- Laravel es el único framework modelado.
+
+Consulta [docs/design.md](docs/design.md) y [docs/evaluation.md](docs/evaluation.md) para la lista completa.
 
 ## Hoja de ruta
 
-| Release | Qué entrega |
-| --- | --- |
-| v0.1.0 | Rebanada de punta a punta: CLI, parseo con tree-sitter, una regla sintáctica, SARIF subido a Code Scanning |
-| v0.2.0 | IR de tres direcciones, grafos de flujo de control, análisis de taint dentro de una función, trazas |
-| v0.3.0 | Tabla de símbolos, grafo de llamadas, análisis entre funciones y archivos |
-| v0.4.0 | Fuentes y sumideros de Laravel, soporte de Blade, flujos del controlador a la vista |
-| v0.5.0 | SARIF completo (caminos, severidad, huellas), supresiones, baseline, GitHub Action |
-| v1.0.0 | Benchmark contra Psalm y Semgrep CE, corpus de regresión con CVE reales, release firmado |
+Hecho:
 
-## Alcance de la 1.0
+- CLI, parsing con tree-sitter, salida SARIF y la primera subida a Code Scanning (v0.1.0).
+- IR de tres direcciones, grafos de flujo de control y análisis de taint entre funciones, métodos y archivos, con trazas.
+- Siete reglas, guardas de validación y paquetes de reglas del proyecto.
+- Fuentes y sumideros de Laravel, traducción de Blade y flujos de controlador a vista.
+- Comentarios de supresión, línea base, huellas y la GitHub Action.
+- Evaluación sobre DVWA.
 
-Dentro del alcance:
+Siguiente:
 
-- CWE-89 y CWE-79 reflejado.
-- Sintaxis de PHP 8.x: PHP puro (superglobales, mysqli, PDO) y Laravel (Request, DB y query builder, Blade).
-- Análisis entre funciones y archivos, con una traza por hallazgo.
+- Benchmark contra Psalm y Semgrep CE sobre CVE reales.
+- Contexto de comillas en SQL.
+- Un modelo de almacenamiento para flujos de segundo orden.
+- Releases firmados y la 1.0.
 
-Fuera del alcance, y documentado como limitación conocida:
+## Documentación
 
-- XSS almacenado y de segundo orden, XSS en el DOM y el escape que depende del contexto HTML (atributo, script, URL).
-- `eval`, variables variables (`$$x`), llamadas dinámicas, reflexión, `extract()` e includes con ruta dinámica.
-- Alias y referencias (`&$x`), y sensibilidad a caminos más allá de guardas simples.
-- Otros frameworks. Más CWE llegan después de la 1.0 como reglas YAML.
-
-sink-php no es sólido (sound) ni pretende serlo. Cero hallazgos no significa que el código sea seguro.
+- [docs/design.md](docs/design.md): la IR y el análisis de taint.
+- [docs/evaluation.md](docs/evaluation.md): resultados sobre DVWA.
+- [docs/rules.md](docs/rules.md): cómo escribir archivos de reglas.
+- [docs/threat-model.md](docs/threat-model.md): en qué confía la herramienta, qué hace con entrada hostil y de qué no protege.
+- [testdata/cves/README.md](testdata/cves/README.md): el corpus de vulnerabilidades publicadas, con resultados y la causa de cada fallo.
+- [docs/adr/](docs/adr/): registros de decisiones de arquitectura.
+- [CONTRIBUTING.md](CONTRIBUTING.md)
+- [SECURITY.md](SECURITY.md)
 
 ## Uso responsable
 

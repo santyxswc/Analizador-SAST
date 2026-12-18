@@ -1,0 +1,381 @@
+/*
+ * @file engine.go
+ * @brief Driver of the taint analysis: indexes the model, analyzes every function to a fixpoint of summaries so
+ * taint is followed across calls, and collects the findings with their traces.
+ * @author Santiago Caicedo
+ */
+
+package taint
+
+import (
+	"context"
+	"sort"
+
+	"github.com/santyxswc/sink-php/internal/domain"
+	"github.com/santyxswc/sink-php/internal/ir"
+)
+
+// summary is what a caller needs to know about a function: how taint moves
+// through it and which of its inputs reach a sink inside it. Summaries only
+// grow from one analysis of the function to the next, which is what makes
+// the fixpoint over the whole program terminate.
+type summary struct {
+	paramToReturn []Kinds // kinds of parameter i that survive to the return value
+	paramToThis   []Kinds // kinds of parameter i that end up stored in $this
+	thisToReturn  Kinds   // kinds of $this that survive to the return value
+
+	returnSource fact // taint the function returns on its own, from a source inside it
+	thisSource   fact // taint the function stores in $this on its own
+
+	paramSinks [][]sinkReach // sinks that parameter i reaches
+	thisSinks  []sinkReach   // sinks that $this reaches
+}
+
+// sinkReach says that an input of a function reaches a sink inside it, or
+// inside something it calls.
+type sinkReach struct {
+	kind  Kinds // one bit
+	loc   domain.Location
+	desc  string             // the sink, for messages
+	steps []domain.TraceStep // from the entry of the function to the sink
+}
+
+// maxSinksPerInput bounds how many sinks a summary records for one input.
+const maxSinksPerInput = 16
+
+// maxTraceSteps bounds the trace a summary carries for one sink.
+const maxTraceSteps = 24
+
+// param returns the kinds of a per-parameter table, tolerating short ones.
+func param(table []Kinds, i int) Kinds {
+	if i < len(table) {
+		return table[i]
+	}
+	return 0
+}
+
+// equal reports whether two summaries tell callers the same thing. Traces
+// are not compared: they explain a flow, they do not change it.
+func (s *summary) equal(o *summary) bool {
+	if s.thisToReturn != o.thisToReturn ||
+		s.returnSource.kindsOf(labelSource) != o.returnSource.kindsOf(labelSource) ||
+		s.thisSource.kindsOf(labelSource) != o.thisSource.kindsOf(labelSource) ||
+		!sameSinks(s.thisSinks, o.thisSinks) {
+		return false
+	}
+	n := max(len(s.paramToReturn), len(o.paramToReturn), len(s.paramToThis), len(o.paramToThis),
+		len(s.paramSinks), len(o.paramSinks))
+	for i := range n {
+		if param(s.paramToReturn, i) != param(o.paramToReturn, i) || param(s.paramToThis, i) != param(o.paramToThis, i) {
+			return false
+		}
+		var a, b []sinkReach
+		if i < len(s.paramSinks) {
+			a = s.paramSinks[i]
+		}
+		if i < len(o.paramSinks) {
+			b = o.paramSinks[i]
+		}
+		if !sameSinks(a, b) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameSinks compares two lists of sinks by kind and location.
+func sameSinks(a, b []sinkReach) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].kind != b[i].kind || a[i].loc != b[i].loc {
+			return false
+		}
+	}
+	return true
+}
+
+// finding is a problem found in one unit, before it is turned into the
+// form reports use.
+type finding struct {
+	rule  int
+	loc   domain.Location
+	msg   string
+	from  string // the variable or function the data came from, without keys
+	trace []domain.TraceStep
+}
+
+// matchKey identifies the calls a model entry may apply to.
+type matchKey struct {
+	kind MatcherKind
+	name string
+}
+
+// Stats says how much work an analysis did.
+type Stats struct {
+	Functions   int // functions analyzed
+	Analyses    int // analyses run; more than Functions because summaries are iterated
+	NotSettled  int // functions whose summary was still changing when the bound was reached
+	NotSolved   int // functions whose dataflow did not converge
+	SummaryHits int // calls resolved to a function of the program
+}
+
+// Engine runs the taint analysis of one program against one model.
+type Engine struct {
+	ctx   context.Context // a cancelled scan stops between two functions
+	model *Model
+	prog  *program
+
+	sourceVars  map[string][]*Source // several sources may name one variable, each with its keys
+	sourceCalls map[matchKey][]*Source
+	sinks       map[matchKey][]*Sink
+	flows       map[matchKey][]*Flow
+	templates   map[matchKey][]*Template
+	guards      map[string][]*Guard // by function name
+	noReturn    map[string]bool     // functions that never return
+	withMethods map[string]bool     // methods that add data to a rendered template
+	classes     map[string]bool     // classes the model names
+
+	includes map[*ir.Instr][]*unit // resolved include statements
+	patterns map[string][]*ir.File // files matching an include pattern
+
+	// globals is what the variables of the global scope may hold when the
+	// top-level code of any file ends. It is what "global $x" reads in a
+	// function: which script ran before is not known there.
+	globals       state
+	globalReaders map[*unit]struct{}
+
+	stats Stats
+}
+
+// maxRunsPerUnit bounds how often one function is analyzed again because a
+// summary it depends on changed. Summaries only grow, so the bound is a
+// defence, not the normal way out. The largest cluster of mutually
+// recursive methods met so far, the query builder of the Laravel framework
+// with seven kinds of taint, needs between 13 and 24 runs for its busiest
+// methods.
+const maxRunsPerUnit = 48
+
+// Analyze runs the analysis over the files and returns the findings in a
+// stable order: by file, position and rule.
+func Analyze(ctx context.Context, model *Model, files []*ir.File) ([]domain.Finding, Stats) {
+	eng := &Engine{
+		ctx:         ctx,
+		model:       model,
+		prog:        newProgram(files),
+		sourceVars:  map[string][]*Source{},
+		sourceCalls: map[matchKey][]*Source{},
+		sinks:       map[matchKey][]*Sink{},
+		flows:       map[matchKey][]*Flow{},
+		templates:   map[matchKey][]*Template{},
+		guards:      map[string][]*Guard{},
+		noReturn:    map[string]bool{},
+		withMethods: map[string]bool{},
+		classes:     map[string]bool{},
+
+		includes:      map[*ir.Instr][]*unit{},
+		patterns:      map[string][]*ir.File{},
+		globalReaders: map[*unit]struct{}{},
+	}
+	key := func(m Matcher) matchKey {
+		if m.Class != "" {
+			eng.classes[m.Class] = true
+		}
+		return matchKey{m.Kind, m.Name}
+	}
+	for _, name := range model.NoReturn {
+		eng.noReturn[name] = true
+	}
+	for i := range model.Guards {
+		g := &model.Guards[i]
+		eng.guards[g.Matcher.Name] = append(eng.guards[g.Matcher.Name], g)
+	}
+	for i := range model.Sources {
+		s := &model.Sources[i]
+		for _, v := range s.Variables {
+			eng.sourceVars[v] = append(eng.sourceVars[v], s)
+		}
+		if s.Matcher.Kind != 0 {
+			eng.sourceCalls[key(s.Matcher)] = append(eng.sourceCalls[key(s.Matcher)], s)
+		}
+	}
+	for i := range model.Sinks {
+		s := &model.Sinks[i]
+		eng.sinks[key(s.Matcher)] = append(eng.sinks[key(s.Matcher)], s)
+	}
+	for i := range model.Flows {
+		f := &model.Flows[i]
+		eng.flows[key(f.Matcher)] = append(eng.flows[key(f.Matcher)], f)
+	}
+
+	for i := range model.Templates {
+		t := &model.Templates[i]
+		eng.templates[key(t.Matcher)] = append(eng.templates[key(t.Matcher)], t)
+		if t.With != "" {
+			eng.withMethods[t.With] = true
+		}
+	}
+	for _, e := range model.EntryPoints {
+		eng.classes[e.Class] = true
+	}
+	for _, o := range model.ObjectSources {
+		eng.classes[o.Class] = true
+	}
+
+	eng.run()
+	return eng.findings(), eng.stats
+}
+
+// run analyzes every unit, then again every unit whose callees turned out
+// to do more than was known, until nothing changes.
+func (eng *Engine) run() {
+	units := eng.prog.units
+	eng.stats.Functions = len(units)
+	queue := make([]*unit, len(units))
+	copy(queue, units)
+	queued := make([]bool, len(units))
+	for i := range queued {
+		queued[i] = true
+	}
+	push := func(u *unit) {
+		if !queued[u.id] {
+			queued[u.id] = true
+			queue = append(queue, u)
+		}
+	}
+
+	for len(queue) > 0 && eng.ctx.Err() == nil {
+		u := queue[0]
+		queue = queue[1:]
+		queued[u.id] = false
+		if u.runs >= maxRunsPerUnit {
+			eng.stats.NotSettled++
+			continue
+		}
+		u.runs++
+		eng.stats.Analyses++
+
+		a := newAnalysis(eng, u)
+		a.run()
+		u.findings = a.found
+
+		// Closures created here start from what they capture, and files
+		// included here from the variables in scope.
+		for index, captured := range a.closures {
+			if target := eng.prog.byFile[u.file][index]; target != nil {
+				a.entries[target], _ = joinStates(a.entries[target], captured)
+			}
+		}
+		for _, target := range sortedUnits(keysOf(a.entries)) {
+			if merged, grew := joinStates(target.captured, a.entries[target]); grew {
+				target.captured = merged
+				push(target)
+			}
+		}
+
+		changed := !a.sum.equal(u.sum)
+		u.sum = a.sum
+		if u.fn.Kind == ir.FuncMain {
+			if merged, grew := joinStates(u.exit, a.exit); grew {
+				u.exit, changed = merged, true
+			}
+			if merged, grew := joinStates(eng.globals, own(a.exit)); grew {
+				eng.globals = merged
+				for _, reader := range sortedUnits(eng.globalReaders) {
+					push(reader)
+				}
+			}
+		}
+		if changed {
+			for _, d := range sortedUnits(u.dependents) {
+				push(d)
+			}
+		}
+	}
+}
+
+// keysOf returns the keys of a map of units as a set.
+func keysOf(m map[*unit]state) map[*unit]struct{} {
+	out := make(map[*unit]struct{}, len(m))
+	for u := range m {
+		out[u] = struct{}{}
+	}
+	return out
+}
+
+// findings gathers the findings of every unit, drops repeats and sorts.
+// A finding is one source reaching one sink: a sink that several sources
+// reach, such as the one echo of a page template, is reported once for each
+// of them, and the same flow found through several callers only once.
+func (eng *Engine) findings() []domain.Finding {
+	type key struct {
+		loc    domain.Location
+		source domain.Location
+		from   string // two sources may enter on one line: $_GET and $_POST
+		rule   int
+	}
+	seen := map[key]bool{}
+	var out []domain.Finding
+	for _, u := range eng.prog.units {
+		for _, f := range u.findings {
+			k := key{loc: f.loc, from: f.from, rule: f.rule}
+			if len(f.trace) > 0 {
+				k.source = f.trace[0].Location
+			}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, domain.Finding{
+				RuleID:   eng.model.Rules[f.rule].ID,
+				Message:  f.msg,
+				Location: f.loc,
+				Trace:    f.trace,
+			})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Location.Path != b.Location.Path {
+			return a.Location.Path < b.Location.Path
+		}
+		if a.Location.Start.Line != b.Location.Start.Line {
+			return a.Location.Start.Line < b.Location.Start.Line
+		}
+		if a.Location.Start.Column != b.Location.Start.Column {
+			return a.Location.Start.Column < b.Location.Start.Column
+		}
+		if a.RuleID != b.RuleID {
+			return a.RuleID < b.RuleID
+		}
+		return sourceBefore(a, b)
+	})
+	return out
+}
+
+// sourceBefore orders two findings at the same sink by where their data
+// comes from.
+func sourceBefore(a, b domain.Finding) bool {
+	if len(a.Trace) == 0 || len(b.Trace) == 0 {
+		return len(a.Trace) < len(b.Trace)
+	}
+	x, y := a.Trace[0].Location, b.Trace[0].Location
+	if x.Path != y.Path {
+		return x.Path < y.Path
+	}
+	if x.Start.Line != y.Start.Line {
+		return x.Start.Line < y.Start.Line
+	}
+	return x.Start.Column < y.Start.Column
+}
+
+// ruleOf returns the rule that reports a kind, or -1.
+func (eng *Engine) ruleOf(kind Kinds) int {
+	for i := range eng.model.KindNames {
+		if kind == 1<<i {
+			return eng.model.RuleOfKind[i]
+		}
+	}
+	return -1
+}

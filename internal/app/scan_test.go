@@ -165,3 +165,35 @@ func TestScanEmptyProject(t *testing.T) {
 		t.Errorf("unexpected result for an empty project: %+v", got)
 	}
 }
+
+func TestSilenced(t *testing.T) {
+	tests := []struct {
+		line  string
+		rule  string
+		alone bool // the line is the one above the finding
+		want  bool
+	}{
+		{"mysqli_query($db, $sql); // sink-php:ignore", "php/sql-injection", false, true},
+		{"// sink-php:ignore php/sql-injection -- table name from a constant list", "php/sql-injection", true, true},
+		{"// sink-php:ignore php/sql-injection", "php/reflected-xss", true, false},
+		{"# sink-php:ignore php/reflected-xss, php/sql-injection", "php/sql-injection", true, true},
+		{"/* sink-php:ignore php/reflected-xss */ echo $x;", "php/reflected-xss", false, true},
+		{"<?php /* sink-php:ignore */ ?><p><?= $x ?></p>", "php/reflected-xss", false, true},
+		{"<!-- sink-php:ignore php/reflected-xss -- escaped upstream -->", "php/reflected-xss", true, true},
+		{"{{-- sink-php:ignore --}}", "php/reflected-xss", true, true},
+		{"  * sink-php:ignore php/reflected-xss", "php/reflected-xss", true, true},
+		{"echo $x; // sink-php ignore", "php/reflected-xss", false, false},
+		{"echo $x;", "php/reflected-xss", false, false},
+		// A reason without "--" is still a reason.
+		{"// sink-php:ignore the id is checked above", "php/sql-injection", true, true},
+		{"// sink-php:ignore php/sql-injection the id is checked above", "php/reflected-xss", true, false},
+		// A marker at the end of a statement is about that statement only.
+		{"echo $a; // sink-php:ignore", "php/reflected-xss", true, false},
+		{"<?php /* sink-php:ignore */ echo $a; ?>", "php/reflected-xss", true, false},
+	}
+	for _, tt := range tests {
+		if got := app.Silenced(tt.line, tt.rule, tt.alone); got != tt.want {
+			t.Errorf("Silenced(%q, %q, %v) = %v, want %v", tt.line, tt.rule, tt.alone, got, tt.want)
+		}
+	}
+}

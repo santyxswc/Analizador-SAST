@@ -1,0 +1,1486 @@
+/*
+ * @file transfer.go
+ * @brief Analysis of one function: the transfer function of every instruction, the handling of calls through
+ * summaries and model entries, sink checks, and the construction of the function's own summary.
+ * @author Santiago Caicedo
+ */
+
+package taint
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/santyxswc/sink-php/internal/dataflow"
+	"github.com/santyxswc/sink-php/internal/domain"
+	"github.com/santyxswc/sink-php/internal/ir"
+)
+
+// wildKey is the state entry for data spread into variables whose names
+// are not known: extract() and variable variables. Every variable read
+// includes it.
+const wildKey = "*"
+
+// maxCandidates bounds how many methods of the same name a call on an
+// object of unknown type is resolved to. Past it the call is treated as a
+// call to unknown code.
+const maxCandidates = 3
+
+// analysis is the taint analysis of one function. It implements
+// dataflow.Analysis over states.
+type analysis struct {
+	eng    *Engine
+	u      *unit
+	fn     *ir.Function
+	path   string
+	all    Kinds
+	copied int // entries of the states copied so far, at joins and at the first write of a block
+
+	varTypes  map[string]string // class of the variables that only ever hold one class
+	tempTypes map[int]string    // class of the temporaries assigned by "new"
+	varFuncs  map[string]int    // closure held by the variables that only ever hold one, by index in file.Functions
+	tempFuncs map[int]int       // closure held by the temporaries that create one
+	tempKeys  []string
+	mergeKeys []string
+
+	// report is set for the pass that runs after the fixpoint: only then
+	// are sinks checked and the summary built.
+	report   bool
+	sum      *summary
+	found    []finding
+	closures map[int]state   // what the closures created here capture, by index in file.Functions
+	entries  map[*unit]state // what the files included here start from
+	exit     state           // top-level code: the variables when it ends
+
+	concats map[int]*ir.Instr // temporaries built by concatenation, for include paths
+	views   map[int][]*unit   // temporaries that hold a rendered template, with the template files
+	written map[string]bool   // top-level code: the variables it assigns
+
+	refine    map[int][]refinement // what the branch at the end of a block says, by block
+	deadEnds  map[int]bool         // blocks that call a function that never returns
+	guardKeys map[string][]string  // the guards there may be about each variable
+}
+
+// newAnalysis prepares the analysis of a unit.
+func newAnalysis(eng *Engine, u *unit) *analysis {
+	a := &analysis{
+		eng: eng, u: u, fn: u.fn, path: u.file.Path, all: eng.model.AllKinds(),
+		tempKeys:  make([]string, u.fn.NumTemps),
+		mergeKeys: make([]string, u.fn.NumMerge),
+		closures:  map[int]state{},
+		entries:   map[*unit]state{},
+		views:     map[int][]*unit{},
+		written:   map[string]bool{},
+		sum: &summary{
+			paramToReturn: make([]Kinds, len(u.fn.Params)),
+			paramToThis:   make([]Kinds, len(u.fn.Params)),
+			paramSinks:    make([][]sinkReach, len(u.fn.Params)),
+		},
+	}
+	a.inferTypes()
+	a.findGuards()
+	if u.fn.Kind == ir.FuncMain {
+		a.findWrites()
+	}
+	return a
+}
+
+// run solves the dataflow problem, then walks the function once more with
+// the final states to report sinks and build the summary.
+func (a *analysis) run() {
+	in, reached, err := dataflow.Solve[state](a.fn, a)
+	if err != nil {
+		a.eng.stats.NotSolved++
+	}
+	a.report = true
+	for i, blk := range a.fn.Blocks {
+		if !reached[i] {
+			continue
+		}
+		e := &env{m: in[i]}
+		for j := range blk.Instrs {
+			a.instr(e, &blk.Instrs[j])
+		}
+		a.terminator(e, &blk.Term)
+	}
+	sortSinks := func(list []sinkReach) []sinkReach {
+		sort.SliceStable(list, func(i, j int) bool {
+			x, y := list[i], list[j]
+			if x.loc.Path != y.loc.Path {
+				return x.loc.Path < y.loc.Path
+			}
+			if x.loc.Start != y.loc.Start {
+				if x.loc.Start.Line != y.loc.Start.Line {
+					return x.loc.Start.Line < y.loc.Start.Line
+				}
+				return x.loc.Start.Column < y.loc.Start.Column
+			}
+			return x.kind < y.kind
+		})
+		if len(list) > maxSinksPerInput {
+			list = list[:maxSinksPerInput]
+		}
+		return list
+	}
+	a.sum.thisSinks = sortSinks(a.sum.thisSinks)
+	for i := range a.sum.paramSinks {
+		a.sum.paramSinks[i] = sortSinks(a.sum.paramSinks[i])
+	}
+}
+
+// Entry returns the state on entry: parameters and $this carry labels, so
+// the analysis learns what the function does with whatever it is given; a
+// closure starts from what it captures.
+func (a *analysis) Entry() state {
+	st := state{}
+	switch a.fn.Kind {
+	case ir.FuncClosure, ir.FuncArrow, ir.FuncMain:
+		for k, c := range a.u.captured {
+			st[k] = c
+		}
+	}
+	switch a.fn.Kind {
+	case ir.FuncClosure, ir.FuncArrow:
+		// A closure is summarized over its parameters like any function,
+		// for the calls that are known to reach it.
+		for i, p := range a.fn.Params {
+			st["$"+p.Name] = cell{whole: fact{{label: labelParam + i, kinds: a.all}}}
+		}
+	case ir.FuncNamed, ir.FuncMethod:
+		entry := a.entryPoint()
+		for i, p := range a.fn.Params {
+			f := fact{{label: labelParam + i, kinds: a.all}}
+			if entry != nil && fromRequest(p) {
+				// The framework fills this parameter from the request.
+				what := "`$" + p.Name + "`"
+				f = append(f, item{label: labelSource, from: origin{path: a.path, span: a.fn.Span}, kinds: entry.Kinds, why: &Step{
+					Path: a.path, Span: a.declaration(), Text: "request data enters through the parameter " + what, What: what,
+				}})
+			}
+			st["$"+p.Name] = cell{whole: f}
+		}
+		if a.hasThis() {
+			st["$this"] = cell{whole: fact{{label: labelThis, kinds: a.all}}}
+		}
+	}
+	return st
+}
+
+// Join merges two states.
+func (a *analysis) Join(current, incoming state) (state, bool) {
+	merged, changed := joinStates(current, incoming)
+	if changed {
+		a.copied += len(merged)
+	}
+	return merged, changed
+}
+
+// maxStateEntries bounds the entries of the states that the solver copies
+// while it analyzes one function. Every block has a state with an entry
+// for each variable that is live there, so a function with thousands of
+// branches over thousands of variables needs room for their product: a
+// file of 177 KB could ask for 9 GB. In the programs measured, the function
+// that copies most is the top-level code of a page with many includes:
+// about 460000 entries in Admidio, 230000 in TorrentPier, 11000 in the
+// Laravel framework.
+const maxStateEntries = 2 << 20
+
+// Exhausted reports whether the analysis of the function used up its room.
+func (a *analysis) Exhausted() bool { return a.copied > maxStateEntries }
+
+// Transfer returns the state after a block.
+func (a *analysis) Transfer(block *ir.Block, in state) state {
+	e := &env{m: in}
+	for i := range block.Instrs {
+		a.instr(e, &block.Instrs[i])
+	}
+	if e.owned {
+		a.copied += len(e.m)
+	}
+	return e.m
+}
+
+// textTypes are the declared types that can hold text of the request.
+var textTypes = map[string]bool{"": true, "string": true, "mixed": true, "array": true, "iterable": true}
+
+// fromRequest reports whether a parameter of an entry point may hold text
+// of the request. It may when it is untyped or when its type, or one part
+// of its union type, can hold a string or an array: "string|int $id" can
+// be text. A parameter declared with a class, which the framework resolves
+// to an object, or with numeric types only, cannot.
+func fromRequest(p ir.Param) bool {
+	if p.Class != "" {
+		return false
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(strings.ToLower(p.Type), "?"), "|") {
+		if textTypes[strings.TrimSpace(part)] {
+			return true
+		}
+	}
+	return false
+}
+
+// entryPoint returns the model entry that makes the parameters of this
+// function request data, if any: a method of a class the framework calls.
+func (a *analysis) entryPoint() *EntryPoint {
+	// The framework routes requests to public instance methods only.
+	if a.fn.Kind != ir.FuncMethod || a.fn.Class == "" || a.fn.Static || a.fn.Hidden || strings.HasPrefix(methodName(a.fn), "__") {
+		return nil
+	}
+	class := normName(a.fn.Class)
+	for i := range a.eng.model.EntryPoints {
+		if e := &a.eng.model.EntryPoints[i]; class != e.Class && a.eng.prog.isSubtype(class, e.Class) {
+			return e
+		}
+	}
+	return nil
+}
+
+// declaration returns the first line of the function, where its parameters
+// are declared.
+func (a *analysis) declaration() ir.Span {
+	span := a.fn.Span
+	if span.End.Line > span.Start.Line {
+		span.End = domain.Position{Line: span.Start.Line + 1, Column: 1}
+	}
+	return span
+}
+
+// hasThis reports whether the function runs on an object.
+func (a *analysis) hasThis() bool {
+	return a.fn.Kind == ir.FuncMethod && !a.fn.Static && a.fn.Class != ""
+}
+
+// inferTypes finds the variables whose class is certain without following
+// the flow: $this, parameters declared with a class, and variables that
+// are only ever assigned "new C" for one C.
+func (a *analysis) inferTypes() {
+	a.tempTypes = map[int]string{}
+	a.varTypes = map[string]string{}
+	a.tempFuncs = map[int]int{}
+	a.varFuncs = map[string]int{}
+	notOneFunc := map[string]bool{}
+	unsure := map[string]bool{}
+	candidate := func(name, class string) {
+		if old, ok := a.varTypes[name]; class == "" || (ok && old != class) {
+			unsure[name] = true
+		}
+		a.varTypes[name] = class
+	}
+	for _, p := range a.fn.Params {
+		if p.ByRef || p.Variadic {
+			candidate(p.Name, "")
+		} else {
+			candidate(p.Name, normName(p.Class))
+		}
+		notOneFunc[p.Name] = true // whatever the caller passes
+	}
+	for _, blk := range a.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if in.Dst == nil || len(in.Dst.Path) > 0 {
+				continue
+			}
+			class, closure := "", -1
+			switch {
+			case in.Op == ir.OpCall && in.Call.Kind == ir.CallNew:
+				class = normName(in.Call.Class)
+			case in.Op == ir.OpClosure:
+				closure = in.Func
+			case in.Op == ir.OpAssign:
+				if p, ok := in.Args[0].(ir.Place); ok && p.IsTemp() {
+					class = a.tempTypes[p.ID]
+					if f, isFunc := a.tempFuncs[p.ID]; isFunc {
+						closure = f
+					}
+				}
+			}
+			switch in.Dst.Root {
+			case ir.RootTemp:
+				if class != "" {
+					a.tempTypes[in.Dst.ID] = class
+				}
+				if closure >= 0 {
+					a.tempFuncs[in.Dst.ID] = closure
+				}
+			case ir.RootVar:
+				candidate(in.Dst.Name, class)
+				// A variable that holds one closure and nothing else:
+				// a call through it is a call to that closure.
+				if old, seen := a.varFuncs[in.Dst.Name]; closure < 0 || (seen && old != closure) {
+					notOneFunc[in.Dst.Name] = true
+				}
+				a.varFuncs[in.Dst.Name] = closure
+			}
+		}
+	}
+	for name := range unsure {
+		delete(a.varTypes, name)
+	}
+	for name := range notOneFunc {
+		delete(a.varFuncs, name)
+	}
+	if a.fn.Class != "" {
+		a.varTypes["this"] = normName(a.fn.Class)
+	}
+}
+
+// closureOf returns the closure a value holds, when it is certain: the
+// value is the temporary that created the closure, or a variable that is
+// never assigned anything else.
+func (a *analysis) closureOf(v ir.Value) *unit {
+	p, ok := v.(ir.Place)
+	if !ok || len(p.Path) > 0 {
+		return nil
+	}
+	index, found := -1, false
+	switch p.Root {
+	case ir.RootTemp:
+		index, found = a.tempFuncs[p.ID]
+	case ir.RootVar:
+		index, found = a.varFuncs[p.Name]
+	}
+	units := a.eng.prog.byFile[a.u.file]
+	if !found || index < 0 || index >= len(units) {
+		return nil
+	}
+	return units[index]
+}
+
+// typeOf returns the class of a value when it is certain and the program
+// or the model knows the class; otherwise "".
+func (a *analysis) typeOf(v ir.Value) string {
+	p, ok := v.(ir.Place)
+	if !ok || len(p.Path) > 0 {
+		return ""
+	}
+	class := ""
+	switch p.Root {
+	case ir.RootVar:
+		class = a.varTypes[p.Name]
+	case ir.RootTemp:
+		class = a.tempTypes[p.ID]
+	}
+	return a.known(class)
+}
+
+// known returns the class if the program declares it or the model names
+// it, and "" otherwise: a name alone says nothing about what a call does.
+func (a *analysis) known(class string) string {
+	if class != "" && (a.eng.prog.hasClass(class) || a.eng.classes[class]) {
+		return class
+	}
+	return ""
+}
+
+// key returns the state key of the variable a place starts at.
+func (a *analysis) key(p ir.Place) string {
+	switch p.Root {
+	case ir.RootVar:
+		return "$" + p.Name
+	case ir.RootTemp:
+		if p.ID >= len(a.tempKeys) {
+			return "t" + strconv.Itoa(p.ID)
+		}
+		if a.tempKeys[p.ID] == "" {
+			a.tempKeys[p.ID] = "t" + strconv.Itoa(p.ID)
+		}
+		return a.tempKeys[p.ID]
+	case ir.RootMerge:
+		if p.ID >= len(a.mergeKeys) {
+			return "m" + strconv.Itoa(p.ID)
+		}
+		if a.mergeKeys[p.ID] == "" {
+			a.mergeKeys[p.ID] = "m" + strconv.Itoa(p.ID)
+		}
+		return a.mergeKeys[p.ID]
+	default:
+		return "c:" + normName(p.Name)
+	}
+}
+
+// fieldName returns the name of the field an accessor selects when the
+// source fixes it: a property name or a constant array key.
+func fieldName(acc ir.Accessor) (string, bool) {
+	switch acc.Kind {
+	case ir.AccProp:
+		if acc.Name != "" {
+			return "->" + acc.Name, true
+		}
+	case ir.AccStaticProp:
+		if acc.Name != "" {
+			return "::" + acc.Name, true
+		}
+	case ir.AccIndex:
+		if c, ok := acc.Key.(ir.Const); ok && (c.Kind == ir.ConstString || c.Kind == ir.ConstInt) {
+			return "[" + c.Text, true
+		}
+	}
+	return "", false
+}
+
+// source returns the model source a place reads from, if any.
+func (a *analysis) source(p ir.Place) *Source {
+	if p.Root != ir.RootVar {
+		return nil
+	}
+	for _, s := range a.eng.sourceVars[p.Name] {
+		if len(s.Keys) == 0 {
+			return s
+		}
+		for _, acc := range p.Path {
+			c, ok := acc.Key.(ir.Const)
+			if acc.Kind != ir.AccIndex || !ok || c.Kind != ir.ConstString {
+				continue
+			}
+			for _, key := range s.Keys {
+				if prefix, isPrefix := strings.CutSuffix(key, "*"); c.Text == key || isPrefix && strings.HasPrefix(c.Text, prefix) {
+					return s
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// cellOf returns the cell of a bare variable, with the taint of unknown
+// variable writes folded in.
+func (a *analysis) cellOf(e *env, p ir.Place) cell {
+	c := e.m[a.key(p)]
+	if p.Root == ir.RootVar {
+		if wild, ok := e.m[wildKey]; ok {
+			c.whole = join(c.whole, wild.whole)
+		}
+	}
+	return c
+}
+
+// read returns the taint of a value: of everything reachable from it, less
+// what a check has shown harmless.
+func (a *analysis) read(e *env, v ir.Value, span ir.Span) fact {
+	p, ok := v.(ir.Place)
+	if !ok {
+		return nil
+	}
+	return a.guarded(e, p, a.readRaw(e, v, span))
+}
+
+// readRaw is read without the guards.
+func (a *analysis) readRaw(e *env, v ir.Value, span ir.Span) fact {
+	p, ok := v.(ir.Place)
+	if !ok {
+		return nil
+	}
+	if src := a.source(p); src != nil {
+		what := "`" + shown(p) + "`"
+		return fact{{label: labelSource, from: origin{path: a.path, span: span}, kinds: src.Kinds, why: &Step{
+			Path: a.path, Span: span, Text: "user input enters through " + what, What: what,
+		}}}
+	}
+	c := a.cellOf(e, p)
+	if kinds := a.objectSource(p); kinds != 0 {
+		what := "`" + shown(p) + "`"
+		c.whole = join(c.whole, fact{{label: labelSource, from: origin{path: a.path, span: span}, kinds: kinds, why: &Step{
+			Path: a.path, Span: span, Text: "user input enters through " + what, What: what,
+		}}})
+	}
+	if len(p.Path) == 0 {
+		return c.flat()
+	}
+	if name, ok := fieldName(p.Path[0]); ok {
+		return join(c.whole, c.field(name))
+	}
+	return c.flat()
+}
+
+// objectSource returns the kinds a read of a property or an element is
+// tainted for because the object is of a class that holds request data.
+func (a *analysis) objectSource(p ir.Place) Kinds {
+	// Inside the class itself, $this->name is the object's own state, not
+	// the magic read of an input value.
+	if len(p.Path) == 0 || p.Root != ir.RootVar || p.Name == "this" || len(a.eng.model.ObjectSources) == 0 {
+		return 0
+	}
+	class := a.varTypes[p.Name]
+	if class == "" {
+		return 0
+	}
+	var kinds Kinds
+	for _, o := range a.eng.model.ObjectSources {
+		if a.eng.prog.isSubtype(class, o.Class) {
+			kinds |= o.Kinds
+		}
+	}
+	return kinds
+}
+
+// readAll returns the joined taint of several values.
+func (a *analysis) readAll(e *env, values []ir.Value, span ir.Span) fact {
+	var out fact
+	for _, v := range values {
+		out = join(out, a.read(e, v, span))
+	}
+	return out
+}
+
+// named reports whether a place is something the programmer wrote, as
+// opposed to a temporary; only those show up in traces.
+func named(p ir.Place) bool { return p.Root == ir.RootVar || p.Root == ir.RootClass }
+
+// write stores a fact in a place. A write to a whole variable or to a field
+// named in the source replaces what was there; a write through a computed
+// key or a deeper path adds to it.
+func (a *analysis) write(e *env, dst ir.Place, f fact, span ir.Span) {
+	if a.source(dst) != nil {
+		// A source cannot be made dirtier, but a clean value stored in
+		// one of its elements replaces what the request sent.
+		if sourceElement(a, dst) {
+			if len(f) == 0 {
+				e.set(guardPrefix+dst.String(), guardCell(a.all))
+			} else {
+				e.set(guardPrefix+dst.String(), cell{})
+			}
+		}
+		return
+	}
+	a.unguard(e, dst)
+	if named(dst) {
+		f = f.step(a.path, span, "assigned to `"+dst.String()+"`")
+	}
+	key := a.key(dst)
+	if len(dst.Path) == 0 {
+		e.set(key, cell{whole: f})
+		return
+	}
+	c := e.m[key]
+	name, ok := fieldName(dst.Path[0])
+	switch {
+	case ok:
+		c = c.withField(name, f, len(dst.Path) > 1)
+	case len(f) == 0:
+		return
+	default:
+		c.whole = join(c.whole, f)
+	}
+	e.set(key, c)
+}
+
+// weakWrite adds taint to a place without removing any: used for the
+// objects a call may have modified.
+func (a *analysis) weakWrite(e *env, v ir.Value, f fact) {
+	dst, ok := v.(ir.Place)
+	if !ok || len(f) == 0 || a.source(dst) != nil {
+		return
+	}
+	a.unguard(e, dst)
+	key := a.key(dst)
+	c := e.m[key]
+	if len(dst.Path) > 0 {
+		if name, ok := fieldName(dst.Path[0]); ok {
+			e.set(key, c.withField(name, f, true))
+			return
+		}
+	}
+	c.whole = join(c.whole, f)
+	e.set(key, c)
+}
+
+// setDst stores the result of an instruction, if it has one.
+func (a *analysis) setDst(e *env, in *ir.Instr, f fact) {
+	if in.Dst != nil {
+		a.write(e, *in.Dst, f, in.Span)
+	}
+}
+
+// instr applies one instruction to the state.
+func (a *analysis) instr(e *env, in *ir.Instr) {
+	switch in.Op {
+	case ir.OpAssign, ir.OpAssignRef:
+		a.assign(e, in)
+
+	case ir.OpConcat, ir.OpOpaque:
+		a.setDst(e, in, a.readAll(e, in.Args, in.Span))
+
+	case ir.OpBinary:
+		// Arithmetic, comparison and logic give numbers and booleans.
+		a.setDst(e, in, nil)
+
+	case ir.OpUnary:
+		var f fact
+		if in.Name == "@" {
+			f = a.readAll(e, in.Args, in.Span)
+		}
+		a.setDst(e, in, f)
+
+	case ir.OpCast:
+		var f fact
+		switch in.Name {
+		case "string", "binary", "array", "object":
+			f = a.readAll(e, in.Args, in.Span)
+		}
+		a.setDst(e, in, f)
+
+	case ir.OpArray:
+		a.array(e, in)
+
+	case ir.OpCall:
+		a.call(e, in)
+
+	case ir.OpConstruct:
+		a.construct(e, in)
+
+	case ir.OpInclude:
+		a.checkSinks(in, matchKey{MatchConstruct, in.Name}, nil, a.facts(e, in), "`"+in.Name+"`", 0)
+		a.include(e, in)
+		a.setDst(e, in, nil)
+
+	case ir.OpGlobal:
+		// The variable is the one of the global scope: it holds whatever
+		// some script left there.
+		if in.Dst != nil {
+			a.eng.globalReaders[a.u] = struct{}{}
+			e.set(a.key(*in.Dst), a.eng.globals[a.key(*in.Dst)])
+		}
+
+	case ir.OpStatic:
+		if len(in.Args) > 0 {
+			a.setDst(e, in, a.read(e, in.Args[0], in.Span))
+		}
+
+	case ir.OpClosure:
+		a.closure(e, in)
+		a.setDst(e, in, nil)
+
+	case ir.OpIter:
+		var f fact
+		switch in.Name {
+		case "valid":
+		case "key":
+			f = a.readKeys(e, in.Args[0], in.Span)
+		default:
+			f = a.read(e, in.Args[0], in.Span)
+		}
+		a.setDst(e, in, f)
+
+	case ir.OpYield:
+		if a.report && len(in.Args) > 0 {
+			a.returns(a.read(e, in.Args[0], in.Span))
+		}
+		a.setDst(e, in, nil)
+
+	case ir.OpCatch:
+		a.setDst(e, in, nil)
+
+	case ir.OpVarRead:
+		// The variable is not known: it may be any of them.
+		var f fact
+		keys := make([]string, 0, len(e.m))
+		for k := range e.m {
+			if k == wildKey || strings.HasPrefix(k, "$") {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			f = join(f, e.m[k].flat())
+		}
+		a.setDst(e, in, f)
+
+	case ir.OpVarWrite:
+		if len(in.Args) < 2 {
+			return
+		}
+		f := a.read(e, in.Args[1], in.Span)
+		if len(f) == 0 {
+			return
+		}
+		text := "written to a variable chosen at run time"
+		if in.Name == "extract" {
+			text = "spread into variables by `extract()`"
+		}
+		wild := e.m[wildKey]
+		wild.whole = join(wild.whole, f.step(a.path, in.Span, text))
+		e.set(wildKey, wild)
+	}
+}
+
+// facts reads every operand of an instruction.
+func (a *analysis) facts(e *env, in *ir.Instr) []fact {
+	out := make([]fact, len(in.Args))
+	for i, v := range in.Args {
+		out[i] = a.read(e, v, in.Span)
+	}
+	return out
+}
+
+// readKeys returns the taint of the keys of an array. Keys written by the
+// program are clean; the keys of data that is tainted as a whole, such as
+// $_GET, are not.
+func (a *analysis) readKeys(e *env, v ir.Value, span ir.Span) fact {
+	p, ok := v.(ir.Place)
+	if !ok {
+		return nil
+	}
+	if len(p.Path) > 0 || a.source(p) != nil {
+		return a.read(e, v, span)
+	}
+	return a.cellOf(e, p).whole
+}
+
+// assign handles a copy. Between whole variables the fields are copied one
+// by one; anything else is the taint of the value read.
+func (a *analysis) assign(e *env, in *ir.Instr) {
+	if in.Dst == nil || len(in.Args) == 0 {
+		return
+	}
+	src, ok := in.Args[0].(ir.Place)
+	if !ok || len(src.Path) > 0 || len(in.Dst.Path) > 0 || a.source(src) != nil || a.source(*in.Dst) != nil {
+		a.setDst(e, in, a.read(e, in.Args[0], in.Span))
+		return
+	}
+	c := a.cellOf(e, src)
+	if a.guardKeys != nil {
+		c = c.mapFacts(func(f fact) fact { return a.guarded(e, src, f) })
+		a.unguard(e, *in.Dst)
+	}
+	if named(*in.Dst) && !c.empty() {
+		text := "assigned to `" + in.Dst.String() + "`"
+		c = c.mapFacts(func(f fact) fact { return f.step(a.path, in.Span, text) })
+	}
+	e.set(a.key(*in.Dst), c)
+}
+
+// array builds the cell of an array literal: elements with constant keys
+// become fields, the rest taints the array as a whole.
+func (a *analysis) array(e *env, in *ir.Instr) {
+	if in.Dst == nil {
+		return
+	}
+	var c cell
+	next, numbered := 0, true
+	for i, v := range in.Args {
+		f := a.read(e, v, in.Span)
+		var k ir.Value
+		if i < len(in.Keys) {
+			k = in.Keys[i]
+		}
+		switch kc, isConst := k.(ir.Const); {
+		case k == nil && numbered:
+			c = c.withField("["+strconv.Itoa(next), f, true)
+			next++
+		case k == nil || k == ir.SpreadKey:
+			numbered = false
+			c.whole = join(c.whole, f)
+		case isConst && kc.Kind == ir.ConstString:
+			c = c.withField("["+kc.Text, f, true)
+		case isConst && kc.Kind == ir.ConstInt:
+			numbered = false // the next positional element follows this key
+			c = c.withField("["+kc.Text, f, true)
+		default:
+			numbered = false
+			c.whole = join(c.whole, join(f, a.read(e, k, in.Span)))
+		}
+	}
+	if len(in.Dst.Path) == 0 && a.source(*in.Dst) == nil {
+		if named(*in.Dst) && !c.empty() {
+			text := "assigned to `" + in.Dst.String() + "`"
+			c = c.mapFacts(func(f fact) fact { return f.step(a.path, in.Span, text) })
+		}
+		e.set(a.key(*in.Dst), c)
+		return
+	}
+	a.setDst(e, in, c.flat())
+}
+
+// construct handles the language constructs that are not calls.
+func (a *analysis) construct(e *env, in *ir.Instr) {
+	switch in.Name {
+	case "isset", "empty":
+		a.setDst(e, in, nil)
+	case "unset":
+		for _, v := range in.Args {
+			p, ok := v.(ir.Place)
+			if !ok || a.source(p) != nil {
+				continue
+			}
+			switch len(p.Path) {
+			case 0:
+				e.set(a.key(p), cell{})
+			case 1:
+				if name, ok := fieldName(p.Path[0]); ok {
+					e.set(a.key(p), e.m[a.key(p)].withField(name, nil, false))
+				}
+			}
+		}
+	case "clone":
+		a.setDst(e, in, a.readAll(e, in.Args, in.Span))
+	default: // echo, print, exit, eval, shell_exec
+		a.checkSinks(in, matchKey{MatchConstruct, in.Name}, nil, a.facts(e, in), "`"+in.Name+"`", 0)
+		a.setDst(e, in, nil)
+	}
+}
+
+// closure records what a closure captures at the point that creates it.
+// Only real taint is passed on: a closure is analyzed once for all its
+// callers, so what depends on the caller's own inputs is left out.
+func (a *analysis) closure(e *env, in *ir.Instr) {
+	if !a.report || in.Func < 0 || in.Func >= len(a.u.file.Functions) {
+		return
+	}
+	target := a.u.file.Functions[in.Func]
+	sourced := func(f fact) fact { return f.only(labelSource, a.all) }
+	st := state{}
+	names := make([]string, 0, len(target.Captures)+1)
+	for _, c := range target.Captures {
+		names = append(names, c.Name)
+	}
+	names = append(names, "this")
+	for _, name := range names {
+		if c := a.cellOf(e, ir.Var(name)).mapFacts(sourced); !c.empty() {
+			st["$"+name] = c
+		}
+	}
+	merged, _ := joinStates(a.closures[in.Func], st)
+	a.closures[in.Func] = merged
+}
+
+// terminator handles the end of a block in the reporting pass: what the
+// function returns and what it leaves in $this go into its summary.
+func (a *analysis) terminator(e *env, t *ir.Terminator) {
+	if t.Kind != ir.TermReturn && t.Kind != ir.TermThrow {
+		return
+	}
+	if t.Kind == ir.TermReturn && a.fn.Kind == ir.FuncMain {
+		a.exit, _ = joinStates(a.exit, a.leaves(e.m))
+	}
+	if t.Kind == ir.TermReturn && t.Value != nil {
+		a.returns(a.read(e, t.Value, t.Span))
+	}
+	if !a.hasThis() {
+		return
+	}
+	for _, it := range a.read(e, ir.Var("this"), t.Span) {
+		switch {
+		case it.label == labelSource:
+			a.sum.thisSource = join(a.sum.thisSource, fact{it})
+		case it.label >= labelParam && it.label-labelParam < len(a.sum.paramToThis):
+			a.sum.paramToThis[it.label-labelParam] |= it.kinds
+		}
+	}
+}
+
+// returns records a returned or yielded value in the summary.
+func (a *analysis) returns(f fact) {
+	for _, it := range f {
+		switch {
+		case it.label == labelSource:
+			a.sum.returnSource = join(a.sum.returnSource, fact{it})
+		case it.label == labelThis:
+			a.sum.thisToReturn |= it.kinds
+		case it.label-labelParam < len(a.sum.paramToReturn):
+			a.sum.paramToReturn[it.label-labelParam] |= it.kinds
+		}
+	}
+}
+
+// loc turns a span of this function's file into a location.
+func (a *analysis) loc(span ir.Span) domain.Location {
+	return domain.Location{Path: a.path, Start: span.Start, End: span.End}
+}
+
+// traceOf turns a provenance chain into trace steps, oldest first.
+func traceOf(s *Step) []domain.TraceStep {
+	var out []domain.TraceStep
+	for ; s != nil; s = s.Prev {
+		out = append(out, domain.TraceStep{
+			Location: domain.Location{Path: s.Path, Start: s.Span.Start, End: s.Span.End},
+			Message:  s.Text,
+		})
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// unlooped drops the steps of a trace that repeat an earlier one. Data
+// that goes round a recursion passes the same places again and again,
+// which tells the reader nothing new.
+func unlooped(steps []domain.TraceStep) []domain.TraceStep {
+	seen := make(map[domain.TraceStep]bool, len(steps))
+	out := steps[:0:0]
+	for _, s := range steps {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// computedKey matches a key that is a temporary of the IR, which means
+// nothing to the reader of a report.
+var computedKey = regexp.MustCompile(`([\[{])[tm]\d+([\]}])`)
+
+// shown returns a place the way a report names it: as the code wrote it,
+// with "..." where a key is computed.
+func shown(p ir.Place) string {
+	return computedKey.ReplaceAllString(p.String(), "${1}...${2}")
+}
+
+// sourceOf returns what the first step of a chain says the data came from.
+func sourceOf(s *Step) string {
+	for s != nil && s.Prev != nil {
+		s = s.Prev
+	}
+	if s == nil {
+		return ""
+	}
+	return s.What
+}
+
+// argsAt returns the indexes of the arguments that may be bound to one
+// parameter of a modelled function: the one at the position, the one named
+// like the parameter, and any unpacked list that may cover the position.
+func argsAt(in *ir.Instr, index int, name string) []int {
+	var info []ir.ArgInfo
+	if in.Call != nil {
+		info = in.Call.ArgInfo
+	}
+	var out []int
+	position := 0
+	for j := range in.Args {
+		var how ir.ArgInfo
+		if j < len(info) {
+			how = info[j]
+		}
+		switch {
+		case how.Spread:
+			if position <= index {
+				out = append(out, j)
+			}
+		case how.Name != "":
+			if name != "" && strings.EqualFold(how.Name, name) {
+				out = append(out, j)
+			}
+		default:
+			if position == index {
+				out = append(out, j)
+			}
+			position++
+		}
+	}
+	return out
+}
+
+// bind returns the parameters of a function of the program that argument j
+// of a call may be bound to.
+func bind(fn *ir.Function, c *ir.Call, j int) []int {
+	info := func(i int) ir.ArgInfo {
+		if i < len(c.ArgInfo) {
+			return c.ArgInfo[i]
+		}
+		return ir.ArgInfo{}
+	}
+	if name := info(j).Name; name != "" {
+		for i, p := range fn.Params {
+			if p.Name == name {
+				return []int{i}
+			}
+		}
+		return nil
+	}
+	position, spread := 0, info(j).Spread
+	for i := range j {
+		switch how := info(i); {
+		case how.Spread:
+			spread = true
+		case how.Name == "":
+			position++
+		}
+	}
+	if spread {
+		// An unpacked list may fill every parameter from here on.
+		var out []int
+		for i := position; i < len(fn.Params); i++ {
+			out = append(out, i)
+		}
+		return out
+	}
+	switch last := len(fn.Params) - 1; {
+	case position <= last:
+		return []int{position}
+	case last >= 0 && fn.Params[last].Variadic:
+		return []int{last}
+	}
+	return nil
+}
+
+// checkSinks reports the arguments of an instruction that reach a sink of
+// the model. skip holds kinds already reported for this call.
+func (a *analysis) checkSinks(in *ir.Instr, k matchKey, match func(*Matcher) bool, args []fact, desc string, skip Kinds) {
+	if !a.report {
+		return
+	}
+	for _, s := range a.eng.sinks[k] {
+		if s.Kind&skip != 0 || (match != nil && !match(&s.Matcher)) {
+			continue
+		}
+		var indexes []int
+		if s.Arg.Kind == PosAllArgs {
+			for j := range args {
+				indexes = append(indexes, j)
+			}
+		} else {
+			indexes = argsAt(in, s.Arg.Index, s.Param)
+		}
+		for _, j := range indexes {
+			a.hit(in.Span, args[j], s.Kind, desc)
+		}
+	}
+}
+
+// hit records that a value reaches a sink of one kind in this function.
+func (a *analysis) hit(span ir.Span, f fact, kind Kinds, desc string) {
+	if len(f) == 0 {
+		return
+	}
+	loc := a.loc(span)
+	last := domain.TraceStep{Location: loc, Message: "reaches " + desc}
+	for _, it := range f {
+		if it.kinds&kind != 0 {
+			a.reach(it, sinkReach{kind: kind, loc: loc, desc: desc, steps: append(traceOf(it.why), last)})
+		}
+	}
+}
+
+// reach records that an item reaches a sink: a finding when the item is
+// real taint, an entry in the summary when it stands for an input of the
+// function.
+func (a *analysis) reach(it item, r sinkReach) {
+	switch {
+	case it.label == labelSource:
+		rule := a.eng.ruleOf(r.kind)
+		if rule < 0 {
+			return
+		}
+		msg := "Untrusted data reaches " + r.desc
+		from := sourceOf(it.why)
+		if from != "" {
+			msg = fmt.Sprintf("Untrusted data from %s reaches %s", from, r.desc)
+		}
+		// $_GET['a'] and $_GET['b'] on one line are one finding; $_GET
+		// and $_POST are two.
+		root, _, _ := strings.Cut(from, "[")
+		a.found = append(a.found, finding{rule: rule, loc: r.loc, msg: msg, from: root, trace: unlooped(r.steps)})
+	case it.label == labelThis:
+		a.sum.thisSinks = addSink(a.sum.thisSinks, r)
+	case it.label-labelParam < len(a.sum.paramSinks):
+		i := it.label - labelParam
+		a.sum.paramSinks[i] = addSink(a.sum.paramSinks[i], r)
+	}
+}
+
+// addSink adds a sink to a list unless it is already there.
+func addSink(list []sinkReach, r sinkReach) []sinkReach {
+	for _, have := range list {
+		if have.kind == r.kind && have.loc == r.loc {
+			return list
+		}
+	}
+	return append(list, r)
+}
+
+// through applies the sinks of a callee's summary to the value passed for
+// one of its inputs.
+func (a *analysis) through(span ir.Span, f fact, sinks []sinkReach, desc string, reached *Kinds) {
+	if !a.report || len(f) == 0 {
+		return
+	}
+	pass := domain.TraceStep{Location: a.loc(span), Message: "passed to `" + desc + "`"}
+	for _, r := range sinks {
+		for _, it := range f {
+			if it.kinds&r.kind == 0 {
+				continue
+			}
+			*reached |= r.kind
+			steps := append(traceOf(it.why), pass)
+			steps = append(steps, r.steps...)
+			if len(steps) > maxTraceSteps {
+				// Keep both ends: where the data came from and the sink.
+				half := maxTraceSteps / 2
+				steps = append(steps[:half:half], steps[len(steps)-half:]...)
+			}
+			a.reach(it, sinkReach{kind: r.kind, loc: r.loc, desc: r.desc, steps: steps})
+		}
+	}
+}
+
+// keep returns the items of a fact restricted to some kinds.
+func keep(f fact, kinds Kinds) fact {
+	if kinds == 0 {
+		return nil
+	}
+	var out fact
+	for _, it := range f {
+		if it.kinds &= kinds; it.kinds != 0 {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// call handles a call: through the summaries of the functions it may run
+// when the program declares them, through the model otherwise, and as
+// unknown code when neither knows the callee.
+func (a *analysis) call(e *env, in *ir.Instr) {
+	c := in.Call
+	if c.Partial { // f(...) makes a closure and calls nothing
+		a.setDst(e, in, nil)
+		return
+	}
+	args := a.facts(e, in)
+
+	var (
+		recv      fact
+		recvValue ir.Value
+		class     string // of the receiver, when certain
+		k         = matchKey{MatchFunction, normName(c.Name)}
+		desc      = c.Name + "()"
+		targets   []*unit
+	)
+	switch c.Kind {
+	case ir.CallFunction:
+		if c.NSName != "" {
+			targets = a.eng.prog.function(normName(c.NSName), a.u.file)
+		}
+		if len(targets) == 0 {
+			targets = a.eng.prog.function(k.name, a.u.file)
+		}
+	case ir.CallMethod:
+		recvValue = c.Receiver
+		recv = a.read(e, c.Receiver, in.Span)
+		class = a.typeOf(c.Receiver)
+		k = matchKey{MatchMethod, strings.ToLower(c.Name)}
+		desc = "->" + c.Name + "()"
+	case ir.CallStatic:
+		class = a.known(normName(c.Class))
+		k = matchKey{MatchMethod, strings.ToLower(c.Name)}
+		desc = c.Class + "::" + c.Name + "()"
+		if c.Relative != "" && a.hasThis() { // parent::method() runs on $this
+			recvValue = ir.Var("this")
+			recv = a.read(e, recvValue, in.Span)
+		}
+	case ir.CallNew:
+		class = a.known(normName(c.Class))
+		k = matchKey{MatchMethod, "__construct"}
+		desc = "new " + c.Class + "()"
+	}
+
+	if a.render(e, in, k, class, args) {
+		return
+	}
+
+	// A callee that is itself computed is unknown code.
+	unknown := func() {
+		f := join(a.readAll(e, in.Args, in.Span), recv)
+		a.setDst(e, in, f.step(a.path, in.Span, "returned by `"+desc+"`"))
+	}
+	if c.Kind == ir.CallDynamic {
+		// $f(...) where $f holds one closure of this function is a call
+		// to that closure.
+		if t := a.closureOf(c.Callee); t != nil {
+			targets, desc = []*unit{t}, c.Callee.String()+"()"
+		}
+	}
+	if len(targets) == 0 && (c.Kind == ir.CallDynamic || (k.name == "" && c.Kind != ir.CallNew)) {
+		desc = "the call"
+		unknown()
+		return
+	}
+
+	if c.Kind != ir.CallFunction {
+		switch {
+		case class != "":
+			targets = a.eng.prog.findMethod(class, k.name)
+		case c.Kind == ir.CallMethod && !strings.HasPrefix(k.name, "__"):
+			// The type of the object is not known. If only a few classes
+			// of the program have a method with this name, it is likely
+			// one of them.
+			if candidates := a.eng.prog.methods[k.name]; len(candidates) <= maxCandidates {
+				targets = candidates
+			}
+		}
+	}
+
+	var result fact
+	var reached Kinds
+	for _, t := range targets {
+		result = join(result, a.apply(e, in, t, args, recv, recvValue, desc, &reached))
+	}
+
+	// The model applies when the program does not declare the callee, and
+	// also when the callee was only guessed from a method name.
+	guessed := len(targets) > 0 && class == "" && c.Kind == ir.CallMethod
+	if len(targets) == 0 || guessed {
+		modelled, matched := a.model(e, in, k, class, args, recv, recvValue, desc, reached)
+		result = join(result, modelled)
+		if !matched && len(targets) == 0 {
+			if c.Kind == ir.CallNew && class != "" && a.eng.prog.hasClass(class) {
+				// A class of the program without a constructor.
+				a.setDst(e, in, nil)
+				return
+			}
+			unknown()
+			return
+		}
+	}
+	a.setDst(e, in, result)
+}
+
+// apply uses the summary of one function of the program for a call to it,
+// and returns the taint of the value of the call.
+func (a *analysis) apply(e *env, in *ir.Instr, t *unit, args []fact, recv fact, recvValue ir.Value, desc string, reached *Kinds) fact {
+	if t.dependents == nil {
+		t.dependents = map[*unit]struct{}{}
+	}
+	t.dependents[a.u] = struct{}{}
+	if a.report {
+		a.eng.stats.SummaryHits++
+	}
+
+	s, c := t.sum, in.Call
+	returned := "returned by `" + desc + "`"
+	stored := "stored in the object by `" + desc + "`"
+
+	out := s.returnSource.step(a.path, in.Span, returned)
+	toThis := s.thisSource.step(a.path, in.Span, stored)
+	if len(recv) > 0 {
+		out = join(out, keep(recv, s.thisToReturn).step(a.path, in.Span, returned))
+		a.through(in.Span, recv, s.thisSinks, desc, reached)
+	}
+	for j, f := range args {
+		if len(f) == 0 {
+			continue
+		}
+		for _, p := range bind(t.fn, c, j) {
+			out = join(out, keep(f, param(s.paramToReturn, p)).step(a.path, in.Span, returned))
+			toThis = join(toThis, keep(f, param(s.paramToThis, p)).step(a.path, in.Span, stored))
+			if p < len(s.paramSinks) {
+				a.through(in.Span, f, s.paramSinks[p], desc, reached)
+			}
+		}
+	}
+	if c.Kind == ir.CallNew {
+		return toThis // the value of "new" is the object the constructor filled
+	}
+	if recvValue != nil {
+		a.weakWrite(e, recvValue, toThis)
+	}
+	return out
+}
+
+// model uses the entries of the model for a call the program does not
+// declare. matched is false when the model says nothing about the callee.
+func (a *analysis) model(e *env, in *ir.Instr, k matchKey, class string, args []fact, recv fact, recvValue ir.Value, desc string, skip Kinds) (out fact, matched bool) {
+	match := func(m *Matcher) bool {
+		if m.Kind != MatchMethod {
+			return true
+		}
+		if class == "" {
+			return m.UnknownReceiver
+		}
+		return a.eng.prog.isSubtype(class, m.Class)
+	}
+	a.checkSinks(in, k, match, args, "`"+desc+"`", skip)
+
+	for _, s := range a.eng.sourceCalls[k] {
+		if !match(&s.Matcher) {
+			continue
+		}
+		if s.Equals != "" {
+			if value, ok := constString(in.Args, s.Arg); !ok || !strings.EqualFold(value, s.Equals) {
+				continue
+			}
+		}
+		matched = true
+		what := "`" + desc + "`"
+		if s.Equals != "" {
+			what = "`" + strings.TrimSuffix(desc, "()") + "(\"" + s.Equals + "\")`"
+		}
+		out = join(out, fact{{label: labelSource, from: origin{path: a.path, span: in.Span}, kinds: s.Kinds, why: &Step{
+			Path: a.path, Span: in.Span, Text: "user input is returned by " + what, What: what,
+		}}})
+	}
+	for _, fl := range a.eng.flows[k] {
+		if !match(&fl.Matcher) {
+			continue
+		}
+		matched = true
+		var from fact
+		switch fl.From.Kind {
+		case PosAllArgs:
+			for _, f := range args {
+				from = join(from, f)
+			}
+		case PosArg:
+			for _, j := range argsAt(in, fl.From.Index, "") {
+				from = join(from, args[j])
+			}
+		case PosReceiver:
+			from = recv
+		}
+		from = from.without(fl.Removes)
+		switch fl.To.Kind {
+		case PosReceiver:
+			if recvValue != nil {
+				a.weakWrite(e, recvValue, from.step(a.path, in.Span, "stored in the object by `"+desc+"`"))
+			}
+			continue
+		case PosArg:
+			// preg_match($re, $text, $found) fills $found: the variable
+			// passed there holds what the function took from the text.
+			for _, j := range argsAt(in, fl.To.Index, "") {
+				if j >= len(in.Args) {
+					continue
+				}
+				if dst, ok := in.Args[j].(ir.Place); ok {
+					a.write(e, dst, from.step(a.path, in.Span, "written to `"+shown(dst)+"` by `"+desc+"`"), in.Span)
+				}
+			}
+			continue
+		}
+		out = join(out, from.step(a.path, in.Span, "passes through `"+desc+"`"))
+	}
+	return out, matched
+}
+
+// render handles the calls that render a template: the template file is
+// analyzed with the keys of the data as its variables. It reports whether
+// the call was one of those.
+func (a *analysis) render(e *env, in *ir.Instr, k matchKey, class string, args []fact) bool {
+	c := in.Call
+	var targets []*unit
+	data := -1
+	handled := false
+
+	if c.Kind == ir.CallMethod && a.eng.withMethods[k.name] {
+		// $view->with('key', $value) and $view->with([...]) add data to
+		// a template rendered earlier in the same expression.
+		if recv, ok := c.Receiver.(ir.Place); ok && recv.IsTemp() && a.views[recv.ID] != nil {
+			targets, handled = a.views[recv.ID], true
+			if key, ok := constString(in.Args, 0); ok && len(args) > 1 {
+				a.handData(targets, state{"$" + key: cell{whole: args[1]}})
+			} else if len(in.Args) == 1 {
+				data = 0
+			}
+		}
+	}
+	if !handled {
+		for _, t := range a.eng.templates[k] {
+			if t.Matcher.Kind == MatchMethod && (class == "" || !a.eng.prog.isSubtype(class, t.Matcher.Class)) {
+				continue
+			}
+			handled = true
+			if name, ok := constString(in.Args, t.NameArg); ok {
+				found := a.templateFiles(t, name)
+				targets = append(targets, found...)
+				if t.Scope {
+					a.handData(found, e.m)
+				}
+			}
+			if t.DataArg >= 0 && t.DataArg < len(in.Args) {
+				data = t.DataArg
+			}
+		}
+	}
+	if !handled {
+		return false
+	}
+	if data >= 0 {
+		a.handData(targets, a.variablesOf(e, in.Args[data], args[data]))
+	}
+	if in.Dst != nil && in.Dst.IsTemp() && len(targets) > 0 {
+		a.views[in.Dst.ID] = targets
+	}
+	a.setDst(e, in, nil)
+	return true
+}
+
+// constString returns argument i when it is a string literal.
+func constString(args []ir.Value, i int) (string, bool) {
+	if i < 0 || i >= len(args) {
+		return "", false
+	}
+	c, ok := args[i].(ir.Const)
+	return c.Text, ok && c.Kind == ir.ConstString
+}
+
+// variablesOf turns an array of template data into the variables the
+// template sees: every key written in the source is a variable; taint that
+// is not tied to a key may be in any of them.
+func (a *analysis) variablesOf(e *env, v ir.Value, flat fact) state {
+	st := state{}
+	p, ok := v.(ir.Place)
+	if !ok {
+		return st
+	}
+	if len(p.Path) > 0 || a.source(p) != nil {
+		st[wildKey] = cell{whole: flat}
+		return st
+	}
+	c := a.cellOf(e, p)
+	for _, ff := range c.fields {
+		if name, isKey := strings.CutPrefix(ff.name, "["); isKey {
+			st["$"+name] = cell{whole: ff.f}
+		}
+	}
+	if len(c.whole) > 0 {
+		st[wildKey] = cell{whole: c.whole}
+	}
+	return st
+}
+
+// handData records the variables some template files start with.
+func (a *analysis) handData(targets []*unit, vars state) {
+	if !a.report {
+		return
+	}
+	vars = a.visible(vars)
+	for _, t := range targets {
+		a.entries[t], _ = joinStates(a.entries[t], vars)
+	}
+}
+
+// templateFiles returns the top-level code of the files a template name
+// may refer to.
+func (a *analysis) templateFiles(t *Template, name string) []*unit {
+	if name == "" || strings.Contains(name, "::") || strings.Contains(name, "..") {
+		return nil
+	}
+	rel := strings.ReplaceAll(name, ".", "/")
+	prog := a.eng.prog
+	var out []*unit
+	for _, dir := range append(append([]string{}, t.Dirs...), "") {
+		for _, ext := range t.Extensions {
+			file := rel + ext
+			if dir != "" {
+				file = dir + "/" + file
+			}
+			for _, p := range prog.sortedPaths {
+				if p == file || strings.HasSuffix(p, "/"+file) {
+					if u := prog.byFile[prog.paths[p]][0]; u != nil && len(out) < maxIncludeTargets {
+						out = append(out, u)
+					}
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out // the configured directories win over a bare suffix match
+		}
+	}
+	return out
+}

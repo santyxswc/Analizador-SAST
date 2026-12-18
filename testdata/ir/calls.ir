@@ -1,0 +1,58 @@
+# 0 func {main}():
+b0:
+  t0 = call strlen($s)
+  t1 = call strlen($s)
+  t2 = call App\Support\escape($s)
+  t3 = call App\Services\local($s)
+  t4 = call App\Support\Str\helper($s)
+  t5 = call {$fn}($s)
+  t6 = call trim($s)
+  t7 = array($obj, "method")
+  t8 = call {t7}($s)
+  t9 = call $obj->run($a, $b)
+  t10 = call $obj?->maybe()
+  t11 = call $obj->{$method}($a)
+  t12 = call $obj->chained()
+  t13 = call t12->again(1)
+  t14 = call App\Models\User::find($id)
+  t15 = call App\Support\Arr::get($arr, "k")
+  t16 = call static::create()
+  t17 = call parent::boot()
+  t18 = call {$class}::make()
+  t19 = call App\Models\User::{$name}()
+  t20 = new App\Models\User($id)
+  $u = t20
+  t21 = new DateTime()
+  $d = t21
+  t22 = new {$class}($a)
+  $dyn = t22
+  t23 = new class@anonymous:33:9($a)
+  $anon = t23
+  t24 = call named(first: 1, second: $b)
+  t25 = call spread(...$args)
+  t26 = call strlen(...)
+  $callable = t26
+  t27 = call $obj->method(...)
+  $bound = t27
+  t28 = isset($a, $b["k"])
+  t29 = empty($a)
+  t30 = eval($code)
+  t31 = array("a" => $a, "b" => $b)
+  $vars = t31
+  t32 = var-read(null, $names)
+  $more = t32
+  var-write extract(null, $_POST)
+  branch $a -> b1, b3
+b1:
+  m0 = true
+  jump b2
+b2:
+  exit(1)
+  exit
+b3:
+  exit("stop")
+  exit
+
+# 1 func class@anonymous:33:9::area():
+b0:
+  return 1

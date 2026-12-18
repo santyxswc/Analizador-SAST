@@ -91,10 +91,68 @@ type sarifResult struct {
 	Level     string          `json:"level"`
 	Message   sarifText       `json:"message"`
 	Locations []sarifLocation `json:"locations"`
+	CodeFlows []sarifCodeFlow `json:"codeFlows,omitempty"`
+
+	// PartialFingerprints lets Code Scanning, and a later scan with
+	// --baseline, recognize the result after the code around it moved.
+	PartialFingerprints map[string]string `json:"partialFingerprints,omitempty"`
+}
+
+// fingerprintKey names the fingerprint of a flow. The suffix is the version
+// of the way it is computed.
+const fingerprintKey = "sinkPhpFlow/v1"
+
+// maxBaselineBytes bounds the report read as a baseline.
+const maxBaselineBytes = 256 << 20
+
+// ReadBaseline returns the fingerprints of the results of a SARIF report
+// written by an earlier scan.
+func ReadBaseline(r io.Reader) (map[string]bool, error) {
+	var log struct {
+		Runs []struct {
+			Results []struct {
+				PartialFingerprints map[string]string `json:"partialFingerprints"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	limited := &io.LimitedReader{R: r, N: maxBaselineBytes + 1}
+	if err := json.NewDecoder(limited).Decode(&log); err != nil {
+		if limited.N <= 0 {
+			return nil, fmt.Errorf("baseline is larger than %d bytes", maxBaselineBytes)
+		}
+		return nil, fmt.Errorf("baseline is not a SARIF report: %w", err)
+	}
+	if log.Runs == nil {
+		return nil, fmt.Errorf("baseline is not a SARIF report: it has no runs")
+	}
+	known := map[string]bool{}
+	for _, run := range log.Runs {
+		for _, result := range run.Results {
+			if fp := result.PartialFingerprints[fingerprintKey]; fp != "" {
+				known[fp] = true
+			}
+		}
+	}
+	return known, nil
+}
+
+// sarifCodeFlow is the path of the data of one result. A flow has one
+// thread: PHP requests do not share the data the analysis follows.
+type sarifCodeFlow struct {
+	ThreadFlows []sarifThreadFlow `json:"threadFlows"`
+}
+
+type sarifThreadFlow struct {
+	Locations []sarifThreadFlowLocation `json:"locations"`
+}
+
+type sarifThreadFlowLocation struct {
+	Location sarifLocation `json:"location"`
 }
 
 type sarifLocation struct {
 	PhysicalLocation sarifPhysicalLocation `json:"physicalLocation"`
+	Message          *sarifText            `json:"message,omitempty"`
 }
 
 type sarifPhysicalLocation struct {
@@ -152,26 +210,44 @@ func (s SARIF) Report(w io.Writer, r app.Result) error {
 		if !ok {
 			return fmt.Errorf("finding refers to unknown rule %q", f.RuleID)
 		}
-		run.Results = append(run.Results, sarifResult{
+		result := sarifResult{
 			RuleID:    f.RuleID,
 			RuleIndex: index,
 			Level:     string(ruleLevel[f.RuleID]),
 			Message:   sarifText{Text: f.Message},
-			Locations: []sarifLocation{{PhysicalLocation: sarifPhysicalLocation{
-				ArtifactLocation: sarifArtifactLocation{URI: pathToURI(f.Location.Path)},
-				Region: sarifRegion{
-					StartLine:   f.Location.Start.Line,
-					StartColumn: f.Location.Start.Column,
-					EndLine:     f.Location.End.Line,
-					EndColumn:   f.Location.End.Column,
-				},
-			}}},
-		})
+			Locations: []sarifLocation{physicalLocation(f.Location)},
+		}
+		if f.Fingerprint != "" {
+			result.PartialFingerprints = map[string]string{fingerprintKey: f.Fingerprint}
+		}
+		if len(f.Trace) > 0 {
+			flow := sarifThreadFlow{Locations: make([]sarifThreadFlowLocation, 0, len(f.Trace))}
+			for _, step := range f.Trace {
+				loc := physicalLocation(step.Location)
+				loc.Message = &sarifText{Text: step.Message}
+				flow.Locations = append(flow.Locations, sarifThreadFlowLocation{Location: loc})
+			}
+			result.CodeFlows = []sarifCodeFlow{{ThreadFlows: []sarifThreadFlow{flow}}}
+		}
+		run.Results = append(run.Results, result)
 	}
 
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(sarifLog{Schema: sarifSchema, Version: sarifVersion, Runs: []sarifRun{run}})
+}
+
+// physicalLocation turns a domain location into a SARIF one.
+func physicalLocation(loc domain.Location) sarifLocation {
+	return sarifLocation{PhysicalLocation: sarifPhysicalLocation{
+		ArtifactLocation: sarifArtifactLocation{URI: pathToURI(loc.Path)},
+		Region: sarifRegion{
+			StartLine:   loc.Start.Line,
+			StartColumn: loc.Start.Column,
+			EndLine:     loc.End.Line,
+			EndColumn:   loc.End.Column,
+		},
+	}}
 }
 
 // pathToURI turns a slash-separated path into a URI reference, escaping each

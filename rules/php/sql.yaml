@@ -1,0 +1,208 @@
+# SQL: query sinks of the database extensions bundled with PHP, the escaping
+# functions that clear the sql kind, and the bound-parameter APIs whose
+# arguments never become query text.
+
+version: 1
+
+sinks:
+  # mysqli, procedural: the link comes first, the query second.
+  - id: php.mysqli-query
+    function: mysqli_query
+    arg: 1
+    kind: sql
+  - id: php.mysqli-real-query
+    function: mysqli_real_query
+    arg: 1
+    kind: sql
+  - id: php.mysqli-multi-query
+    function: mysqli_multi_query
+    arg: 1
+    kind: sql
+  - id: php.mysqli-prepare
+    function: mysqli_prepare
+    arg: 1
+    kind: sql
+
+  # mysql, removed in PHP 7 but still found in legacy code.
+  - id: php.mysql-query
+    function: mysql_query
+    arg: 0
+    kind: sql
+  - id: php.mysql-unbuffered-query
+    function: mysql_unbuffered_query
+    arg: 0
+    kind: sql
+  - id: php.mysql-db-query
+    function: mysql_db_query
+    arg: 1
+    kind: sql
+
+  # PostgreSQL, SQLite 2, SQL Server and ODBC.
+  - id: php.pg-query
+    function: pg_query
+    arg: 1
+    kind: sql
+  - id: php.pg-send-query
+    function: pg_send_query
+    arg: 1
+    kind: sql
+  - id: php.pg-prepare
+    function: pg_prepare
+    arg: 2
+    kind: sql
+  - id: php.sqlite-query
+    function: sqlite_query
+    arg: 1
+    kind: sql
+  - id: php.mssql-query
+    function: mssql_query
+    arg: 0
+    kind: sql
+  - id: php.odbc-exec
+    function: odbc_exec
+    arg: 1
+    kind: sql
+  - id: php.odbc-prepare
+    function: odbc_prepare
+    arg: 1
+    kind: sql
+
+  # PDO: the query text is the sink; bound parameters are not.
+  - id: php.pdo.query
+    method: { class: PDO, name: query }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: php.pdo.exec
+    method: { class: PDO, name: exec }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: php.pdo.prepare
+    method: { class: PDO, name: prepare }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+
+  # mysqli, object style.
+  - id: php.mysqli.query
+    method: { class: mysqli, name: query }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: php.mysqli.prepare
+    method: { class: mysqli, name: prepare }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: php.mysqli.multi-query
+    method: { class: mysqli, name: multi_query }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: php.mysqli.real-query
+    method: { class: mysqli, name: real_query }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+
+  # SQLite3.
+  - id: php.sqlite3.query
+    method: { class: SQLite3, name: query }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: php.sqlite3.exec
+    method: { class: SQLite3, name: exec }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: php.sqlite3.query-single
+    method: { class: SQLite3, name: querySingle }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: php.sqlite3.prepare
+    method: { class: SQLite3, name: prepare }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+
+sanitizers:
+  # Escaping for a quoted SQL string literal. Version 1 cannot tell quoted
+  # from unquoted context, so these are modelled generously (ADR 0003).
+  - id: php.mysqli-real-escape-string
+    function: mysqli_real_escape_string
+    from: arg[1]
+    removes: [sql]
+  - id: php.mysql-real-escape-string
+    function: mysql_real_escape_string
+    from: arg[0]
+    removes: [sql]
+  - id: php.mysql-escape-string
+    function: mysql_escape_string
+    from: arg[0]
+    removes: [sql]
+  - id: php.addslashes
+    function: addslashes
+    from: arg[0]
+    removes: [sql]
+  - id: php.pg-escape-string
+    function: pg_escape_string
+    removes: [sql]
+  - id: php.pg-escape-literal
+    function: pg_escape_literal
+    removes: [sql]
+  - id: php.sqlite-escape-string
+    function: sqlite_escape_string
+    from: arg[0]
+    removes: [sql]
+  - id: php.mysqli.real-escape-string
+    method: { class: mysqli, name: real_escape_string }
+    unknown-receiver: match
+    from: arg[0]
+    removes: [sql]
+  - id: php.mysqli.escape-string
+    method: { class: mysqli, name: escape_string }
+    unknown-receiver: match
+    from: arg[0]
+    removes: [sql]
+  - id: php.pdo.quote
+    method: { class: PDO, name: quote }
+    unknown-receiver: match
+    from: arg[0]
+    removes: [sql]
+  - id: php.sqlite3.escape-string
+    method: { class: SQLite3, name: escapeString }
+    unknown-receiver: match
+    from: arg[0]
+    removes: [sql]
+
+  # Bound parameters travel apart from the query text, so nothing that goes
+  # in comes back out as taint.
+  - id: php.pdostatement.execute
+    method: { class: PDOStatement, name: execute }
+    unknown-receiver: match
+    removes: all
+  - id: php.pdostatement.bind-param
+    method: { class: PDOStatement, name: bindParam }
+    unknown-receiver: match
+    removes: all
+  - id: php.pdostatement.bind-value
+    method: { class: PDOStatement, name: bindValue }
+    unknown-receiver: match
+    removes: all
+  - id: php.mysqli-stmt.bind-param
+    method: { class: mysqli_stmt, name: bind_param }
+    unknown-receiver: match
+    removes: all
+  - id: php.mysqli-stmt.execute
+    method: { class: mysqli_stmt, name: execute }
+    unknown-receiver: match
+    removes: all
+  - id: php.mysqli-stmt-bind-param
+    function: mysqli_stmt_bind_param
+    removes: all
+  - id: php.mysqli-stmt-execute
+    function: mysqli_stmt_execute
+    removes: all

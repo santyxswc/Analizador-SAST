@@ -1,0 +1,208 @@
+/*
+ * @file program.go
+ * @brief Index of a whole program for the taint analysis: functions by name, classes with their ancestors and
+ * methods, and the per-function analysis units that hold summaries and findings.
+ * @author Santiago Caicedo
+ */
+
+package taint
+
+import (
+	"path"
+	"sort"
+	"strings"
+
+	"github.com/santyxswc/sink-php/internal/ir"
+)
+
+// unit is one function of the program together with what the analysis
+// knows about it.
+type unit struct {
+	id    int
+	file  *ir.File
+	index int // position in file.Functions
+	fn    *ir.Function
+
+	sum      *summary
+	findings []finding
+	runs     int
+
+	// dependents are the units that used this unit's summary and must be
+	// analyzed again when it changes.
+	dependents map[*unit]struct{}
+
+	// captured is the state the unit starts from when its code runs inside
+	// another scope: the variables a closure takes from the code that
+	// creates it, and for the top-level code of a file the variables of the
+	// code that includes it.
+	captured state
+
+	// exit is the state of the variables when the top-level code of a file
+	// ends, which is what the code that includes the file sees next.
+	exit state
+}
+
+// classInfo is one declaration of a class.
+type classInfo struct {
+	decl    *ir.Class
+	methods map[string]*unit // by lower-case method name
+}
+
+// program indexes the functions and classes of every file. PHP compares
+// function and class names without regard to case, so every key is lower
+// case and has no leading backslash.
+type program struct {
+	units   []*unit
+	byFile  map[*ir.File][]*unit // parallel to file.Functions; nil for functions without a body
+	funcs   map[string][]*unit
+	classes map[string][]*classInfo
+	methods map[string][]*unit // every method with a name, whatever its class
+
+	paths       map[string]*ir.File // files by slash-separated path
+	sortedPaths []string
+
+	ancestors map[string][]string // memo of ancestorsOf
+}
+
+// normName returns a function or class name the way the index stores it.
+func normName(name string) string {
+	return strings.ToLower(strings.TrimPrefix(name, `\`))
+}
+
+// methodName returns the method part of "Class::method".
+func methodName(fn *ir.Function) string {
+	if i := strings.LastIndex(fn.Name, "::"); i >= 0 {
+		return strings.ToLower(fn.Name[i+2:])
+	}
+	return strings.ToLower(fn.Name)
+}
+
+// newProgram indexes the files.
+func newProgram(files []*ir.File) *program {
+	p := &program{
+		byFile:    make(map[*ir.File][]*unit, len(files)),
+		funcs:     map[string][]*unit{},
+		classes:   map[string][]*classInfo{},
+		methods:   map[string][]*unit{},
+		ancestors: map[string][]string{},
+		paths:     make(map[string]*ir.File, len(files)),
+	}
+	for _, file := range files {
+		clean := path.Clean(file.Path)
+		p.paths[clean] = file
+		p.sortedPaths = append(p.sortedPaths, clean)
+		units := make([]*unit, len(file.Functions))
+		for i, fn := range file.Functions {
+			if len(fn.Blocks) == 0 {
+				continue
+			}
+			u := &unit{id: len(p.units), file: file, index: i, fn: fn, sum: &summary{}}
+			units[i] = u
+			p.units = append(p.units, u)
+			if fn.Kind == ir.FuncNamed {
+				name := normName(fn.Name)
+				p.funcs[name] = append(p.funcs[name], u)
+			}
+		}
+		p.byFile[file] = units
+		for _, decl := range file.Classes {
+			info := &classInfo{decl: decl, methods: map[string]*unit{}}
+			for _, idx := range decl.Methods {
+				if idx < 0 || idx >= len(units) || units[idx] == nil {
+					continue
+				}
+				name := methodName(file.Functions[idx])
+				info.methods[name] = units[idx]
+				p.methods[name] = append(p.methods[name], units[idx])
+			}
+			name := normName(decl.Name)
+			p.classes[name] = append(p.classes[name], info)
+		}
+	}
+	sort.Strings(p.sortedPaths)
+	return p
+}
+
+// hasClass reports whether the program declares a class.
+func (p *program) hasClass(name string) bool { return len(p.classes[name]) > 0 }
+
+// ancestorsOf returns every class, interface and trait a class inherits
+// from, directly or not, nearest first. Names that the program does not
+// declare are included: a class may extend a built-in one.
+func (p *program) ancestorsOf(class string) []string {
+	if cached, ok := p.ancestors[class]; ok {
+		return cached
+	}
+	seen := map[string]bool{class: true}
+	var out []string
+	queue := []string{class}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		for _, info := range p.classes[current] {
+			parents := append([]string{info.decl.Parent}, info.decl.Traits...)
+			parents = append(parents, info.decl.Interfaces...)
+			for _, parent := range parents {
+				name := normName(parent)
+				if name == "" || seen[name] {
+					continue
+				}
+				seen[name] = true
+				out = append(out, name)
+				queue = append(queue, name)
+			}
+		}
+	}
+	p.ancestors[class] = out
+	return out
+}
+
+// isSubtype reports whether class is, extends or implements of.
+func (p *program) isSubtype(class, of string) bool {
+	if class == of {
+		return true
+	}
+	for _, a := range p.ancestorsOf(class) {
+		if a == of {
+			return true
+		}
+	}
+	return false
+}
+
+// findMethod returns the method a call on an object of the class runs: the
+// one the class declares or, failing that, the nearest inherited one.
+func (p *program) findMethod(class, method string) []*unit {
+	for _, name := range append([]string{class}, p.ancestorsOf(class)...) {
+		var found []*unit
+		for _, info := range p.classes[name] {
+			if u := info.methods[method]; u != nil {
+				found = append(found, u)
+			}
+		}
+		if len(found) > 0 {
+			return found
+		}
+	}
+	return nil
+}
+
+// function returns the functions with a name. When the calling file
+// declares one, that one wins: two scripts that are never loaded together
+// may each declare their own.
+func (p *program) function(name string, from *ir.File) []*unit {
+	all := p.funcs[name]
+	if len(all) < 2 {
+		return all
+	}
+	var local []*unit
+	for _, u := range all {
+		if u.file == from {
+			local = append(local, u)
+		}
+	}
+	if len(local) > 0 {
+		return local
+	}
+	return all
+}

@@ -9,6 +9,7 @@ package fs
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,6 +33,8 @@ func TestListFindsOnlyProjectPHPFiles(t *testing.T) {
 	write(t, filepath.Join(root, "index.php"), "<?php")
 	write(t, filepath.Join(root, "app", "Http", "Controller.PHP"), "<?php")
 	write(t, filepath.Join(root, "app", "notes.txt"), "text")
+	write(t, filepath.Join(root, "app", "view.phtml"), "<?php")
+	write(t, filepath.Join(root, "app", "db.inc"), "<?php")
 	write(t, filepath.Join(root, "vendor", "lib", "lib.php"), "<?php")
 	write(t, filepath.Join(root, "node_modules", "x", "x.php"), "<?php")
 	write(t, filepath.Join(root, ".git", "hooks", "hook.php"), "<?php")
@@ -49,8 +52,20 @@ func TestListFindsOnlyProjectPHPFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(skipped) != 0 {
-		t.Errorf("unexpected skipped entries: %v", skipped)
+	// What is left out is said: third-party directories and links. The
+	// version control directory is not code and is not listed.
+	var left []string
+	for _, k := range skipped {
+		rel, err := filepath.Rel(root, filepath.FromSlash(k.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, fmt.Sprintf("%s excluded=%v", filepath.ToSlash(rel), k.Excluded))
+	}
+	slices.Sort(left)
+	wantLeft := []string{"link.php excluded=false", "linkdir excluded=false", "node_modules excluded=true", "vendor excluded=true"}
+	if strings.Join(left, "; ") != strings.Join(wantLeft, "; ") {
+		t.Errorf("skipped entries:\n got: %v\nwant: %v", left, wantLeft)
 	}
 	var got []string
 	for _, f := range files {
@@ -60,7 +75,7 @@ func TestListFindsOnlyProjectPHPFiles(t *testing.T) {
 		}
 		got = append(got, filepath.ToSlash(rel))
 	}
-	want := []string{"app/Http/Controller.PHP", "index.php"}
+	want := []string{"app/Http/Controller.PHP", "app/db.inc", "app/view.phtml", "index.php"}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}

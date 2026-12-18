@@ -19,64 +19,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	ts "github.com/tree-sitter/go-tree-sitter"
 	php "github.com/tree-sitter/tree-sitter-php/bindings/go"
 
 	"github.com/santyxswc/sink-php/internal/app"
-	"github.com/santyxswc/sink-php/internal/domain"
+	"github.com/santyxswc/sink-php/internal/ir"
 )
 
 // DefaultParseBudget is the longest a single file may take to parse.
 const DefaultParseBudget = 10 * time.Second
 
-// kind is this package's own name for the grammar symbols it cares about.
-// Grammar symbol ids are mapped to it once, at start-up.
-type kind uint8
-
-const (
-	kindOther kind = iota
-	kindPHPTag
-	kindExpressionStatement
-	kindEchoStatement
-	kindPrintIntrinsic
-	kindSequenceExpression
-	kindParenthesizedExpression
-	kindBinaryExpression
-	kindConditionalExpression
-	kindEncapsedString
-	kindHeredoc
-	kindHeredocBody
-	kindSubscriptExpression
-	kindVariableName
-)
-
-var kindNames = map[string]kind{
-	"php_tag":                  kindPHPTag,
-	"expression_statement":     kindExpressionStatement,
-	"echo_statement":           kindEchoStatement,
-	"print_intrinsic":          kindPrintIntrinsic,
-	"sequence_expression":      kindSequenceExpression,
-	"parenthesized_expression": kindParenthesizedExpression,
-	"binary_expression":        kindBinaryExpression,
-	"conditional_expression":   kindConditionalExpression,
-	"encapsed_string":          kindEncapsedString,
-	"heredoc":                  kindHeredoc,
-	"heredoc_body":             kindHeredocBody,
-	"subscript_expression":     kindSubscriptExpression,
-	"variable_name":            kindVariableName,
+// loweringFields are the grammar fields the lowering reads.
+var loweringFields = []string{
+	"left", "right", "operator", "condition", "body", "alternative", "name", "object", "scope", "function",
+	"arguments", "value", "type", "parameters", "reference_modifier", "static_modifier", "initialize", "update",
+	"return_expression", "conditional_expressions", "alias", "argument",
 }
 
 // Frontend implements app.Frontend. It is immutable after New and safe for
 // concurrent use.
 type Frontend struct {
 	language    *ts.Language
-	kinds       []kind // indexed by grammar symbol id
-	fieldOp     uint16
-	fieldBody   uint16
-	fieldAlt    uint16
-	fieldCond   uint16
+	kindNames   []string          // grammar name of every symbol id
+	kindNamed   []bool            // whether a symbol id is a named node
+	fields      map[string]uint16 // field ids used by the lowering
 	parseBudget time.Duration
 }
 
@@ -91,46 +60,23 @@ func New() (*Frontend, error) {
 		return nil, errors.New("load PHP grammar")
 	}
 
-	f := &Frontend{
-		language:    language,
-		kinds:       make([]kind, language.NodeKindCount()),
-		parseBudget: DefaultParseBudget,
+	f := &Frontend{language: language, parseBudget: DefaultParseBudget}
+	count := language.NodeKindCount()
+	f.kindNames = make([]string, count)
+	f.kindNamed = make([]bool, count)
+	for id := range f.kindNames {
+		f.kindNames[id] = language.NodeKindForId(uint16(id))   // #nosec G115 -- as above
+		f.kindNamed[id] = language.NodeKindIsNamed(uint16(id)) // #nosec G115 -- as above
 	}
-	found := make(map[kind]bool, len(kindNames))
-	for id := range f.kinds {
-		symbol := uint16(id) // #nosec G115 -- NodeKindCount fits in uint16 by the grammar format
-		if !language.NodeKindIsNamed(symbol) {
-			continue
-		}
-		if k, ok := kindNames[language.NodeKindForId(symbol)]; ok {
-			f.kinds[id] = k
-			found[k] = true
-		}
-	}
-	for name, k := range kindNames {
-		if !found[k] {
-			return nil, fmt.Errorf("PHP grammar has no node kind %q", name)
-		}
-	}
-
-	fields := map[string]*uint16{
-		"operator":    &f.fieldOp,
-		"body":        &f.fieldBody,
-		"alternative": &f.fieldAlt,
-		"condition":   &f.fieldCond,
-	}
-	for name, id := range fields {
-		*id = language.FieldIdForName(name)
-		if *id == 0 {
+	f.fields = make(map[string]uint16, len(loweringFields))
+	for _, name := range loweringFields {
+		id := language.FieldIdForName(name)
+		if id == 0 {
 			return nil, fmt.Errorf("PHP grammar has no field %q", name)
 		}
+		f.fields[name] = id
 	}
 	return f, nil
-}
-
-// Rules returns the rules this frontend can report.
-func (f *Frontend) Rules() []domain.Rule {
-	return []domain.Rule{ruleReflectedXSS}
 }
 
 // NewWorker creates a worker with its own parser. A parser must not be
@@ -153,11 +99,18 @@ func (w *worker) Close() {
 	w.parser.Close()
 }
 
-// Analyze parses one file and returns its findings and parse statistics.
+// Analyze parses one file and returns its findings, its IR and parse
+// statistics.
 // Syntax errors are not failures: tree-sitter always returns a tree, and the
 // parts it could not understand are counted. An error is returned only when
 // the file could not be parsed within the time budget or ctx was cancelled.
 func (w *worker) Analyze(ctx context.Context, path string, src []byte) (app.FileResult, error) {
+	// A Blade template is analyzed as the PHP template it stands for. The
+	// translation keeps every line on its line, so positions still point
+	// into the file as written.
+	if strings.HasSuffix(path, ".blade.php") {
+		src = bladeToPHP(src)
+	}
 	deadline := time.Now().Add(w.frontend.parseBudget)
 	overBudget := false
 	options := &ts.ParseOptions{
@@ -192,17 +145,62 @@ func (w *worker) Analyze(ctx context.Context, path string, src []byte) (app.File
 	}
 	defer tree.Close()
 
-	a := analysis{frontend: w.frontend, path: path, src: src}
-	a.walk(tree.RootNode())
+	file := &ir.File{Path: path, Lines: countLines(src)}
+	file.ErrorNodes, file.MissingNodes = countErrors(tree.RootNode())
+	lw := lowerer{fe: w.frontend, src: src, pos: positioner{src: src}, file: file}
+	// The budget of the file covers lowering too: the tree of a file made
+	// to be slow is large, and walking it is the longer half of the work.
+	lw.stop = func() bool { return ctx.Err() != nil || time.Now().After(deadline) }
+	lw.lowerFile(tree.RootNode())
+	if lw.stopped {
+		if err := ctx.Err(); err != nil {
+			return app.FileResult{}, err
+		}
+		return app.FileResult{}, fmt.Errorf("parsing and lowering took longer than %s", w.frontend.parseBudget)
+	}
 
-	return app.FileResult{
-		Findings:     a.findings,
-		Lines:        countLines(src),
-		ErrorNodes:   a.errorNodes,
-		MissingNodes: a.missingNodes,
-	}, nil
+	res := app.FileResult{
+		IR:           file,
+		Lines:        file.Lines,
+		ErrorNodes:   file.ErrorNodes,
+		MissingNodes: file.MissingNodes,
+	}
+	if lw.tooDeep {
+		res.Partial = fmt.Sprintf("code nested deeper than %d levels was not analyzed", maxLowerDepth)
+	}
+	return res, nil
 }
 
+// countErrors returns how many subtrees the parser could not understand
+// and how many tokens it had to invent. A tree without errors, the usual
+// case, is not walked at all.
+func countErrors(root *ts.Node) (errorNodes, missingNodes int) {
+	if !root.HasError() {
+		return 0, 0
+	}
+	cursor := root.Walk()
+	defer cursor.Close()
+	for {
+		n := cursor.Node()
+		switch {
+		case n.IsError():
+			errorNodes++
+		case n.IsMissing():
+			missingNodes++
+		}
+		// Only subtrees that contain an error are worth entering.
+		if n.HasError() && cursor.GotoFirstChild() {
+			continue
+		}
+		for !cursor.GotoNextSibling() {
+			if !cursor.GotoParent() {
+				return errorNodes, missingNodes
+			}
+		}
+	}
+}
+
+// countLines returns the number of lines of a file.
 func countLines(src []byte) int {
 	n := bytes.Count(src, []byte{'\n'})
 	if len(src) > 0 && src[len(src)-1] != '\n' {

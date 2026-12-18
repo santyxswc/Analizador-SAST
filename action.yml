@@ -1,0 +1,84 @@
+name: sink-php
+description: Taint analysis for PHP and Laravel. Scans the repository and uploads the findings to GitHub code scanning.
+author: santyxswc
+branding:
+  icon: shield
+  color: purple
+
+inputs:
+  path:
+    description: File or directory to scan, relative to the workspace.
+    default: "."
+  rules:
+    description: Directory with rule files of the project, added to the built-in ones. Empty for none.
+    default: ""
+  sarif:
+    description: Where to write the SARIF report.
+    default: sink-php.sarif
+  upload:
+    description: Upload the report to code scanning ("true" or "false"). Needs the security-events write permission.
+    default: "true"
+  fail-on:
+    description: >-
+      Fail the step when the scan reports a finding of at least this severity:
+      any, low, medium, high or critical. The default, none, never fails the
+      step: code scanning shows the findings.
+    default: none
+
+outputs:
+  sarif:
+    description: Path of the SARIF report.
+    value: ${{ steps.scan.outputs.sarif }}
+  findings:
+    description: Number of findings in the report.
+    value: ${{ steps.scan.outputs.findings }}
+
+runs:
+  using: composite
+  steps:
+    # The analyzer is built from the sources of the action itself. It needs
+    # cgo, so the runner must have a C compiler; GitHub-hosted runners do.
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache-dependency-path: ${{ github.action_path }}/go.sum
+
+    - name: Build sink-php
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: go build -trimpath -o "${RUNNER_TEMP}/sink-php" ./cmd/sink-php
+
+    - name: Scan
+      id: scan
+      shell: bash
+      # Inputs reach the script through the environment, never through
+      # expression expansion inside the script text.
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        RULES_DIR: ${{ inputs.rules }}
+        SARIF_FILE: ${{ inputs.sarif }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        args=(scan --format sarif -o "${SARIF_FILE}" --stats --fail-on "${FAIL_ON}")
+        if [ -n "${RULES_DIR}" ]; then
+          args+=(--rules "${RULES_DIR}")
+        fi
+        status=0
+        "${RUNNER_TEMP}/sink-php" "${args[@]}" -- "${SCAN_PATH}" || status=$?
+        echo "sarif=${SARIF_FILE}" >> "${GITHUB_OUTPUT}"
+        if [ "${status}" -gt 1 ]; then
+          echo "::error::sink-php could not complete the scan"
+          exit "${status}"
+        fi
+        echo "findings=$(jq '[.runs[].results[]] | length' "${SARIF_FILE}")" >> "${GITHUB_OUTPUT}"
+        if [ "${status}" = 1 ]; then
+          echo "::error::sink-php reported findings of severity ${FAIL_ON} or higher"
+          exit 1
+        fi
+
+    - name: Upload to code scanning
+      if: ${{ always() && inputs.upload == 'true' && steps.scan.outputs.sarif != '' }}
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif }}
+        category: sink-php

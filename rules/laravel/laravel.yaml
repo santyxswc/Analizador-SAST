@@ -1,0 +1,269 @@
+# Laravel pack: where request data enters a Laravel application, the query
+# builder methods that take raw SQL, and the helpers that escape or return
+# trusted values. Loaded together with the PHP pack, whose kinds and rules it
+# uses.
+#
+# Three things about Laravel cannot be written in this format yet and live in
+# code next to the loader: views rendered with view(), controller actions
+# that receive route parameters, and properties read from the request object.
+
+version: 1
+
+sources:
+  # Input methods of the request. Illuminate\Http\Request is what controllers
+  # declare; form requests extend FormRequest.
+  - id: laravel.request.input
+    method: { class: Illuminate\Http\Request, name: input }
+    unknown-receiver: match
+  - id: laravel.request.get
+    method: { class: Illuminate\Http\Request, name: get }
+  - id: laravel.request.query
+    method: { class: Illuminate\Http\Request, name: query }
+  - id: laravel.request.post
+    method: { class: Illuminate\Http\Request, name: post }
+  - id: laravel.request.all
+    method: { class: Illuminate\Http\Request, name: all }
+  - id: laravel.request.only
+    method: { class: Illuminate\Http\Request, name: only }
+  - id: laravel.request.except
+    method: { class: Illuminate\Http\Request, name: except }
+  - id: laravel.request.string
+    method: { class: Illuminate\Http\Request, name: string }
+  - id: laravel.request.str
+    method: { class: Illuminate\Http\Request, name: str }
+  - id: laravel.request.json
+    method: { class: Illuminate\Http\Request, name: json }
+  - id: laravel.request.cookie
+    method: { class: Illuminate\Http\Request, name: cookie }
+  - id: laravel.request.header
+    method: { class: Illuminate\Http\Request, name: header }
+  - id: laravel.request.route
+    method: { class: Illuminate\Http\Request, name: route }
+  - id: laravel.request.segment
+    method: { class: Illuminate\Http\Request, name: segment }
+  - id: laravel.request.path
+    method: { class: Illuminate\Http\Request, name: path }
+  - id: laravel.request.full-url
+    method: { class: Illuminate\Http\Request, name: fullUrl }
+  - id: laravel.request.content
+    method: { class: Illuminate\Http\Request, name: getContent }
+  # Validation checks the shape of the data, not what it may contain.
+  - id: laravel.request.validated
+    method: { class: Illuminate\Http\Request, name: validated }
+    unknown-receiver: match
+  - id: laravel.request.validate
+    method: { class: Illuminate\Http\Request, name: validate }
+  - id: laravel.request.safe
+    method: { class: Illuminate\Http\Request, name: safe }
+
+  # The same methods through the facades.
+  - id: laravel.facade.request.input
+    method: { class: Illuminate\Support\Facades\Request, name: input }
+  - id: laravel.facade.request.get
+    method: { class: Illuminate\Support\Facades\Request, name: get }
+  - id: laravel.facade.request.all
+    method: { class: Illuminate\Support\Facades\Request, name: all }
+  - id: laravel.facade.request.query
+    method: { class: Illuminate\Support\Facades\Request, name: query }
+  - id: laravel.facade.request-alias.input
+    method: { class: Request, name: input }
+  - id: laravel.facade.request-alias.get
+    method: { class: Request, name: get }
+  - id: laravel.facade.request-alias.all
+    method: { class: Request, name: all }
+  - id: laravel.facade.input.get
+    method: { class: Input, name: get }
+  - id: laravel.facade.input.all
+    method: { class: Input, name: all }
+
+  # request('name') reads one input value; old('name') is the input of the
+  # previous request.
+  - id: laravel.helper.request
+    function: request
+  - id: laravel.helper.old
+    function: old
+
+sinks:
+  # Raw SQL through the DB facade, by its alias and by its full name.
+  - id: laravel.db.raw
+    method: { class: Illuminate\Support\Facades\DB, name: raw }
+    arg: 0
+    kind: sql
+  - id: laravel.db.select
+    method: { class: Illuminate\Support\Facades\DB, name: select }
+    arg: 0
+    kind: sql
+  - id: laravel.db.select-one
+    method: { class: Illuminate\Support\Facades\DB, name: selectOne }
+    arg: 0
+    kind: sql
+  - id: laravel.db.scalar
+    method: { class: Illuminate\Support\Facades\DB, name: scalar }
+    arg: 0
+    kind: sql
+  - id: laravel.db.insert
+    method: { class: Illuminate\Support\Facades\DB, name: insert }
+    arg: 0
+    kind: sql
+  - id: laravel.db.update
+    method: { class: Illuminate\Support\Facades\DB, name: update }
+    arg: 0
+    kind: sql
+  - id: laravel.db.delete
+    method: { class: Illuminate\Support\Facades\DB, name: delete }
+    arg: 0
+    kind: sql
+  - id: laravel.db.statement
+    method: { class: Illuminate\Support\Facades\DB, name: statement }
+    arg: 0
+    kind: sql
+  - id: laravel.db.unprepared
+    method: { class: Illuminate\Support\Facades\DB, name: unprepared }
+    arg: 0
+    kind: sql
+  - id: laravel.db-alias.raw
+    method: { class: DB, name: raw }
+    arg: 0
+    kind: sql
+  - id: laravel.db-alias.select
+    method: { class: DB, name: select }
+    arg: 0
+    kind: sql
+  - id: laravel.db-alias.select-one
+    method: { class: DB, name: selectOne }
+    arg: 0
+    kind: sql
+  - id: laravel.db-alias.scalar
+    method: { class: DB, name: scalar }
+    arg: 0
+    kind: sql
+  - id: laravel.db-alias.insert
+    method: { class: DB, name: insert }
+    arg: 0
+    kind: sql
+  - id: laravel.db-alias.update
+    method: { class: DB, name: update }
+    arg: 0
+    kind: sql
+  - id: laravel.db-alias.delete
+    method: { class: DB, name: delete }
+    arg: 0
+    kind: sql
+  - id: laravel.db-alias.statement
+    method: { class: DB, name: statement }
+    arg: 0
+    kind: sql
+  - id: laravel.db-alias.unprepared
+    method: { class: DB, name: unprepared }
+    arg: 0
+    kind: sql
+
+  # Query builder methods whose first argument is SQL text. The names are
+  # distinctive, so they match whatever the receiver is: a builder is almost
+  # never a typed variable.
+  - id: laravel.builder.where-raw
+    method: { class: Illuminate\Database\Query\Builder, name: whereRaw }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: laravel.builder.or-where-raw
+    method: { class: Illuminate\Database\Query\Builder, name: orWhereRaw }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: laravel.builder.select-raw
+    method: { class: Illuminate\Database\Query\Builder, name: selectRaw }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: laravel.builder.from-raw
+    method: { class: Illuminate\Database\Query\Builder, name: fromRaw }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: laravel.builder.order-by-raw
+    method: { class: Illuminate\Database\Query\Builder, name: orderByRaw }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: laravel.builder.group-by-raw
+    method: { class: Illuminate\Database\Query\Builder, name: groupByRaw }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: laravel.builder.having-raw
+    method: { class: Illuminate\Database\Query\Builder, name: havingRaw }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+  - id: laravel.builder.or-having-raw
+    method: { class: Illuminate\Database\Query\Builder, name: orHavingRaw }
+    unknown-receiver: match
+    arg: 0
+    kind: sql
+
+  # A string handed to response() is sent as the body, as HTML by default.
+  - id: laravel.helper.response
+    function: response
+    arg: 0
+    kind: html
+
+sanitizers:
+  # e() is what {{ }} compiles to.
+  - id: laravel.helper.e
+    function: e
+    from: arg[0]
+    removes: [html]
+
+  # Helpers that return values the application controls.
+  - id: laravel.helper.csrf-token
+    function: csrf_token
+    removes: all
+  - id: laravel.helper.csrf-field
+    function: csrf_field
+    removes: all
+  - id: laravel.helper.method-field
+    function: method_field
+    removes: all
+  - id: laravel.helper.config
+    function: config
+    removes: all
+  - id: laravel.helper.env
+    function: env
+    removes: all
+  - id: laravel.helper.asset
+    function: asset
+    removes: all
+  - id: laravel.helper.now
+    function: now
+    removes: all
+  - id: laravel.helper.bcrypt
+    function: bcrypt
+    removes: all
+
+  # Bound values of the query builder: where('name', $value) never becomes
+  # SQL text.
+  - id: laravel.builder.where
+    method: { class: Illuminate\Database\Query\Builder, name: where }
+    unknown-receiver: match
+    removes: all
+  - id: laravel.builder.or-where
+    method: { class: Illuminate\Database\Query\Builder, name: orWhere }
+    unknown-receiver: match
+    removes: all
+  - id: laravel.builder.where-in
+    method: { class: Illuminate\Database\Query\Builder, name: whereIn }
+    unknown-receiver: match
+    removes: all
+  - id: laravel.builder.find
+    method: { class: Illuminate\Database\Query\Builder, name: find }
+    unknown-receiver: match
+    removes: all
+  - id: laravel.builder.find-or-fail
+    method: { class: Illuminate\Database\Query\Builder, name: findOrFail }
+    unknown-receiver: match
+    removes: all
+  - id: laravel.builder.first-where
+    method: { class: Illuminate\Database\Query\Builder, name: firstWhere }
+    unknown-receiver: match
+    removes: all

@@ -1,0 +1,160 @@
+# 0 func {main}():
+b0:
+  return
+
+# 1 func conditionals($a, $b):
+b0:
+  branch $a -> b1, b2
+b1:
+  echo("a")
+  jump b6
+b2:
+  branch $b -> b3, b5
+b3:
+  branch $a -> b5, b4
+b4:
+  echo("b")
+  jump b6
+b5:
+  echo("c")
+  jump b6
+b6:
+  branch $a -> b8, b7
+b7:
+  branch $b -> b8, b9
+b8:
+  echo("either")
+  jump b9
+b9:
+  echo("end")
+  return
+
+# 2 func loops($items, $n):
+b0:
+  jump b1
+b1:
+  t0 = $n > 0
+  branch t0 -> b2, b3
+b2:
+  t1 = $n
+  t2 = $n - 1
+  $n = t2
+  jump b1
+b3:
+  t3 = $n
+  t4 = $n + 1
+  $n = t4
+  jump b4
+b4:
+  t5 = $n < 3
+  branch t5 -> b3, b5
+b5:
+  $i = 0
+  $j = 10
+  jump b6
+b6:
+  t6 = $i < $j
+  branch t6 -> b7, b11
+b7:
+  t7 = $i == 5
+  branch t7 -> b10, b8
+b8:
+  t8 = $i == 7
+  branch t8 -> b11, b9
+b9:
+  echo($i)
+  jump b10
+b10:
+  t9 = $i
+  t10 = $i + 1
+  $i = t10
+  t11 = $j
+  t12 = $j - 1
+  $j = t12
+  jump b6
+b11:
+  t13 = iter valid($items)
+  branch t13 -> b12, b16
+b12:
+  $item = iter value($items)
+  jump b13
+b13:
+  t14 = iter valid($item)
+  branch t14 -> b14, b11
+b14:
+  $key = iter key($item)
+  $value = iter value($item)
+  branch $value -> b11, b15
+b15:
+  branch $key -> b16, b13
+b16:
+  t15 = iter valid($items)
+  branch t15 -> b17, b18
+b17:
+  $ref = iter value-ref($items)
+  $ref = 1
+  jump b16
+b18:
+  return
+
+# 3 func switches($x):
+b0:
+  t0 = $x == 1
+  branch t0 -> b1, b2
+b1:
+  echo("one")
+  jump b3
+b2:
+  t1 = $x == 2
+  branch t1 -> b3, b4
+b3:
+  echo("two")
+  jump b5
+b4:
+  echo("other")
+  jump b5
+b5:
+  t2 = $x === 1
+  branch t2 -> b7, b6
+b6:
+  t3 = $x === 2
+  branch t3 -> b7, b8
+b7:
+  m0 = "small"
+  jump b11
+b8:
+  t4 = $x === 3
+  branch t4 -> b9, b10
+b9:
+  m0 = "three"
+  jump b11
+b10:
+  m0 = "big"
+  jump b11
+b11:
+  return m0
+
+# 4 func jumps($x):
+b0:
+  branch $x -> b1, b2
+b1:
+  return "early"
+b2:
+  echo("done")
+  return
+
+# 5 func alternative($rows):
+b0:
+  branch $rows -> b1, b3
+b1:
+  t0 = iter valid($rows)
+  branch t0 -> b2, b4
+b2:
+  $row = iter value($rows)
+  echo($row)
+  jump b1
+b3:
+  echo("none")
+  jump b4
+b4:
+  return

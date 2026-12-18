@@ -1,0 +1,27 @@
+# 0 func {main}():
+b0:
+  t0 = isset($_GET["title"])
+  branch t0 -> b1, b2
+b1:
+  m0 = $_GET["title"]
+  jump b3
+b2:
+  m0 = "Home"
+  jump b3
+b3:
+  $title = m0
+  echo($title)
+  branch $items -> b4, b7
+b4:
+  t1 = iter valid($items)
+  branch t1 -> b5, b6
+b5:
+  $item = iter value($items)
+  jump b4
+b6:
+  echo($item["name"], ", $item[", price)
+  jump b7
+b7:
+  t2 = call date("Y")
+  echo(t2)
+  return

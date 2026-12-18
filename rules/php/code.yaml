@@ -1,0 +1,33 @@
+# Code: constructs and functions that run a string as PHP code, or call a
+# function whose name is a string.
+
+version: 1
+
+sinks:
+  # Code given as a string.
+  - id: php.eval
+    construct: eval
+    arg: all
+    kind: code
+  - id: php.assert
+    function: assert
+    arg: 0
+    kind: code
+  - id: php.create-function.args
+    function: create_function
+    arg: 0
+    kind: code
+  - id: php.create-function.body
+    function: create_function
+    arg: 1
+    kind: code
+
+  # A callable given by name: a request value picks the function to run.
+  - id: php.call-user-func
+    function: call_user_func
+    arg: 0
+    kind: code
+  - id: php.call-user-func-array
+    function: call_user_func_array
+    arg: 0
+    kind: code

@@ -1,0 +1,151 @@
+# Files: include and require, the filesystem functions that take a path, and
+# basename, which strips the directory part from a path.
+
+version: 1
+
+sinks:
+  # include and require run the file they load.
+  - id: php.include
+    construct: include
+    arg: all
+    kind: include
+  - id: php.include-once
+    construct: include_once
+    arg: all
+    kind: include
+  - id: php.require
+    construct: require
+    arg: all
+    kind: include
+  - id: php.require-once
+    construct: require_once
+    arg: all
+    kind: include
+
+  # Reading and writing files: the path is the first argument.
+  - id: php.fopen
+    function: fopen
+    arg: 0
+    kind: path
+  - id: php.file-get-contents
+    function: file_get_contents
+    arg: 0
+    kind: path
+  - id: php.file-put-contents
+    function: file_put_contents
+    arg: 0
+    kind: path
+  - id: php.readfile
+    function: readfile
+    arg: 0
+    kind: path
+  - id: php.file
+    function: file
+    arg: 0
+    kind: path
+  - id: php.parse-ini-file
+    function: parse_ini_file
+    arg: 0
+    kind: path
+  - id: php.simplexml-load-file
+    function: simplexml_load_file
+    arg: 0
+    kind: path
+  - id: php.highlight-file
+    function: highlight_file
+    arg: 0
+    kind: path
+  - id: php.show-source
+    function: show_source
+    arg: 0
+    kind: path
+
+  # Deleting, creating and listing.
+  - id: php.unlink
+    function: unlink
+    arg: 0
+    kind: path
+  - id: php.rmdir
+    function: rmdir
+    arg: 0
+    kind: path
+  - id: php.mkdir
+    function: mkdir
+    arg: 0
+    kind: path
+  - id: php.opendir
+    function: opendir
+    arg: 0
+    kind: path
+  - id: php.scandir
+    function: scandir
+    arg: 0
+    kind: path
+
+  # Copying and moving: both paths matter. For an upload only the target is
+  # a path the request chooses; the source is the temporary file.
+  - id: php.copy.from
+    function: copy
+    arg: 0
+    kind: path
+  - id: php.copy.to
+    function: copy
+    arg: 1
+    kind: path
+  - id: php.rename.from
+    function: rename
+    arg: 0
+    kind: path
+  - id: php.rename.to
+    function: rename
+    arg: 1
+    kind: path
+  - id: php.move-uploaded-file
+    function: move_uploaded_file
+    arg: 1
+    kind: path
+
+  # Classes that open a path. The receiver type must be known: open is a
+  # common method name.
+  - id: php.splfileobject.construct
+    method: { class: SplFileObject, name: __construct }
+    arg: 0
+    kind: path
+  - id: php.ziparchive.open
+    method: { class: ZipArchive, name: open }
+    arg: 0
+    kind: path
+
+sanitizers:
+  # basename keeps only the last component, so no "../" and no directory
+  # survive. It does not limit which file of the directory is chosen.
+  # realpath is deliberately not modelled: it resolves "../" but does not
+  # check where the result points.
+  - id: php.basename
+    function: basename
+    from: arg[0]
+    removes: [path, include]
+
+  # What a file holds is not the path that named it: the result of reading
+  # a file does not carry the taint of the path. The request body, read
+  # through php://input, is a source of its own (core.yaml). Whether the
+  # contents of a file can be trusted is a second-order question this
+  # analysis does not ask.
+  - id: php.file-get-contents.contents
+    function: file_get_contents
+    removes: all
+  - id: php.file.contents
+    function: file
+    removes: all
+  - id: php.file-exists
+    function: file_exists
+    removes: all
+  - id: php.is-file
+    function: is_file
+    removes: all
+  - id: php.is-dir
+    function: is_dir
+    removes: all
+  - id: php.filesize
+    function: filesize
+    removes: all
