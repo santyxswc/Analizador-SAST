@@ -15,11 +15,12 @@ What was measured:
 
 | Item | Value |
 |------|-------|
-| Tool | `sink-php`, commit `d558137` |
+| Tool | `sink-php` v0.2.0 |
 | Target | DVWA, upstream `master`, commit `5c41a21910ff71d9aabfa356193c2fb9af035661` (2026-12-11) |
 | Date | 2026-12-17 |
 | Command | `sink-php scan . --stats -o dvwa-eval.txt`, run from the DVWA root |
 | Rules | the built-in pack: `php/sql-injection`, `php/reflected-xss`, `php/command-injection`, `php/file-inclusion`, `php/path-traversal`, `php/code-injection`, `php/unsafe-deserialization` |
+| Sources | `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`; the request-controlled keys of `$_SERVER` (`HTTP_*`, `REQUEST_URI`, `PHP_SELF`, ...); `$_FILES[...]['name']`, `['type']` and `['full_path']`; `file_get_contents('php://input')` and `fopen('php://input')` |
 | Scan statistics | 176 files, 13562 lines, 0 syntax errors, 364 functions lowered and analyzed, 0 opaque instructions, 0 not converged |
 
 How findings were judged. Each finding is one (source, sink) pair. A finding
@@ -39,32 +40,40 @@ behaves on this code, not on PHP applications in general.
 
 ## Summary
 
-Precision (66 findings):
+Precision (76 findings):
 
 | Verdict | Count |
 |---------|-------|
-| TP | 41 |
-| True flow, low impact | 13 |
+| TP | 52 |
+| True flow, low impact | 12 |
 | FP | 12 |
-| **Total** | **66** |
-| Precision, TP only | 41 / 66 = 62.1% |
-| Precision, TP and true flows | 54 / 66 = 81.8% |
+| **Total** | **76** |
+| Precision, TP only | 52 / 76 = 68.4% |
+| Precision, TP and true flows | 64 / 76 = 84.2% |
 
 Recall (in-scope intended weaknesses, module x level, low/medium/high only):
 
 | Item | Count |
 |------|-------|
 | In-scope units | 25 |
-| Detected | 16 |
-| Missed | 9 |
-| **Recall** | **16 / 25 = 64.0%** |
-| Recall without stored and DOM XSS (out of scope by design, 6 units) | 16 / 19 = 84.2% |
+| Detected | 17 |
+| Missed | 8 |
+| **Recall** | **17 / 25 = 68.0%** |
+| Recall without stored and DOM XSS (out of scope by design, 6 units) | 17 / 19 = 89.5% |
 
-The 25 units are: `exec`, `fi`, `sqli`, `sqli_blind`, `xss_r`, `xss_s`,
-`xss_d` and `csp` at three levels each (24), and `api` at high (1). The 9
-misses are `sqli` medium and high, `xss_s` low, medium and high, `xss_d` low,
-medium and high, and `api` high. `sqli_blind` medium counts as detected, but
-only its SQLite branch was reported (see [Misses](#misses)).
+Scope: a unit is in scope when the module's intended weakness is an injection
+flaw that one of the seven rules names, and the attacker's data reaches the
+sink by taint from a modelled source within one request. The 25 units are:
+`exec`, `fi`, `sqli`, `sqli_blind`, `xss_r`, `xss_s`, `xss_d` and `csp` at
+three levels each (24), and `api` at high (1). The 8 misses are `sqli` medium
+and high, `xss_s` low, medium and high, and `xss_d` low, medium and high.
+`sqli_blind` medium counts as detected, but only its SQLite branch was
+reported (see [Misses](#misses)).
+
+Real flaws that are not the intended weakness of their module are not counted
+in recall. Many TPs are of this kind: SQL injection in `brute`, `bac` and
+`authbypass`; XSS in `brute`, `captcha`, `upload`, `api`, `cryptography`,
+`sqli` and the helper pages; path traversal in the help and source viewers.
 
 ## Findings
 
@@ -74,7 +83,12 @@ renderers in `dvwa/includes/dvwaPage.inc.php` (sinks at lines 389, 461 and
 497). Every module page builds `$page['body']` and passes it to one of them,
 so most XSS findings are located there; the source column names the page.
 
-### php/reflected-xss (29)
+When a source sits inside a string literal that spans several lines, the
+reported source line is the first line of the statement, not the line of the
+source itself (for example `cryptography/source/low.php:52` for a
+`$_SERVER['PHP_SELF']` on line 56).
+
+### php/reflected-xss (42)
 
 | Location | Source | Verdict | Reason |
 |----------|--------|---------|--------|
@@ -83,7 +97,6 @@ so most XSS findings are located there; the source column names the page.
 | dvwaPage.inc.php:497 | `$_COOKIE['theme']` | True flow, low impact | Same cookie, source page renderer. |
 | dvwaPage.inc.php:389 | `$_COOKIE['security']` (dvwaPage.inc.php:205) | FP | dvwaPage.inc.php:22 resets the cookie to a fixed level unless it is in `array('low','medium','high','impossible')`. |
 | dvwaPage.inc.php:389 | `$_COOKIE['user_role']` (bac/source/low.php:89) | True flow, low impact | Broken Access Control, low. Cookie printed raw; same cookie-planting condition as `theme`. |
-| dvwaPage.inc.php:389 | `$_GET['user_id']` (bac/source/medium.php:17) | FP | Broken Access Control, medium. `preg_match('/^\d+$/')` guard; the printed fields are database rows, not the request value. |
 | dvwaPage.inc.php:389 | `$_GET['username']` (brute/source/low.php:5) | TP | Brute Force, low. The name is printed after a successful login, and the SQL injection in the same query makes the login succeed with markup in the name (`admin' #<script>...`). |
 | dvwaPage.inc.php:389 | `$_GET['username']` (brute/source/medium.php:5) | FP | Brute Force, medium. Printed only when the escaped value equals an existing user name. |
 | dvwaPage.inc.php:389 | `$_GET['username']` (brute/source/high.php:8) | FP | Brute Force, high. Same condition. |
@@ -99,19 +112,33 @@ so most XSS findings are located there; the source column names the page.
 | dvwaPage.inc.php:389 | `$_GET['name']` (xss_r/source/low.php:8) | TP | Reflected XSS, low. No filter. |
 | dvwaPage.inc.php:389 | `$_GET['name']` (xss_r/source/medium.php:8) | TP | Reflected XSS, medium. Removes only the literal `<script>`. |
 | dvwaPage.inc.php:389 | `$_GET['name']` (xss_r/source/high.php:8) | TP | Reflected XSS, high. The regex only removes `<script`; `<img onerror>` passes. |
+| dvwaPage.inc.php:389 | `$_FILES['uploaded']['name']` (upload/source/low.php:6) | TP | File Upload, low. `basename()` of the client file name is printed raw in `<pre>` after the move succeeds. A name such as `<img src=x onerror=alert(1)>.jpg` has no `/` and is a valid file name on Linux. No anti-CSRF token; a cross-site multipart POST can set the file name. Not the module's intended weakness. |
+| dvwaPage.inc.php:389 | `$_FILES['uploaded']['name']` (upload/source/medium.php:6) | TP | File Upload, medium. Same; the type check uses the client-sent MIME type. |
+| dvwaPage.inc.php:389 | `$_FILES['uploaded']['name']` (upload/source/high.php:6) | TP | File Upload, high. Same; the name must end in `.jpg`, `.jpeg` or `.png` and the content must be a real image, both chosen by the attacker. |
+| dvwaPage.inc.php:389 | `$_FILES['uploaded']['name']` (upload/source/impossible.php:8) | FP | File Upload, impossible. Only the extension reaches the output, and line 26 accepts it only when `strtolower($uploaded_ext)` is `jpg`, `jpeg` or `png`. |
+| dvwaPage.inc.php:389 | `$_SERVER['REQUEST_URI']` (api/source/low.php:9) | TP | API, low. The URI is placed inside a JavaScript string, `const url = '...'` (line 47). A `'` in the path is sent unencoded by browsers and ends the string: `index.php/';alert(1)//`. Depends on the server passing path info to `index.php`; not verified by running. Not the module's intended weakness. |
+| dvwaPage.inc.php:389 | `$_SERVER['REQUEST_URI']` (api/source/medium.php:3) | TP | API, medium. Same construct (lines 31 and 51). Same condition. |
+| dvwaPage.inc.php:389 | `$_SERVER['PHP_SELF']` (api/source/medium.php:78) | TP | API, medium. Printed raw in `<form action="...">` (line 83). `PHP_SELF` includes the decoded path info, so `index.php/"><script>...` breaks out of the attribute. Depends on the server passing path info; not verified by running. |
+| dvwaPage.inc.php:389 | `$_SERVER['PHP_SELF']` (cryptography/source/low.php:52) | TP | Cryptography, low. Same `<form action>` construct (line 56). Same condition. |
+| dvwaPage.inc.php:389 | `$_SERVER['PHP_SELF']` (cryptography/source/low.php:101) | TP | Cryptography, low. Second form (line 102). |
+| dvwaPage.inc.php:389 | `$_SERVER['PHP_SELF']` (cryptography/source/medium.php:99) | TP | Cryptography, medium. Same construct (line 100). |
 | dvwaPage.inc.php:497 | `$_POST['username']` (csrf/test_credentials.php:12) | TP | CSRF helper page. The name is printed in `Wrong password for '...'`; escaping for SQL does not touch `<>`; no anti-CSRF token. |
 | dvwaPage.inc.php:497 | `$_POST['id']` (sqli/session-input.php:12) | TP | SQL Injection helper page. The value is stored in the session and printed raw in the same response. |
 | dvwaPage.inc.php:497 | `$_GET['id']`, `$_GET['security']` (view_source.php:12-13) | TP (2) | Source viewer, any level. Both printed raw in `<h2>` (line 88). |
-| dvwaPage.inc.php:497 | `$_GET['id']` (view_source_all.php:12) | FP | The request value only selects a file. What is printed is the file's contents passed through `highlight_string()`, which HTML-encodes. |
 | vulnerabilities/csp/source/jsonp.php:12 | `$_GET['callback']` | TP | CSP Bypass, high. JSONP callback: served as `application/json`, so not HTML, but loaded as a script it runs attacker JavaScript under `script-src 'self'`. This is the intended gadget. |
+| api/src/HealthController.php:184 | `php://input` (HealthController.php:46) | FP | API `health/echo`. The value is passed through `json_encode` and the response is `Content-Type: application/json` (api/public/index.php:12). Not rendered as HTML, and a JSON object is not valid as a script. |
+| api/src/OrderController.php:334 | `php://input` (OrderController.php:185) | FP | API `order` create. Same: JSON-encoded, served as JSON. |
+| api/src/OrderController.php:334 | `php://input` (OrderController.php:245) | FP | API `order` update. Same. |
+| api/src/UserController.php:295 | `php://input` (UserController.php:161) | FP | API `user` create. Same. |
+| api/src/UserController.php:295 | `php://input` (UserController.php:215) | FP | API `user` update. Same. |
 
 ### php/sql-injection (11)
 
 | Location | Source | Verdict | Reason |
 |----------|--------|---------|--------|
-| bac/source/medium.php:22 | `$_GET['user_id']` | FP | Broken Access Control, medium. `preg_match('/^\d+$/', ...)` at line 14 guards every use. |
-| bac/source/medium.php:29 | `$_GET['user_id']` | FP | Same guard. |
-| bac/source/medium.php:73 | `$_GET['user_id']` | FP | Same guard. |
+| authbypass/change_user_details.php:48 | `php://input` (line 26) | TP | Authorisation Bypass, low to high. `first_name`, `surname` and `id` from the JSON body are concatenated into an `UPDATE`. Not the module's intended weakness. |
+| bac/source/low.php:81 | `$_SERVER['HTTP_X_FORWARDED_FOR']` (line 77) | TP | Broken Access Control, low. The header is placed in a quoted string of an `INSERT` into `bac_log`. Not the module's intended weakness. |
+| bac/source/medium.php:73 | `$_SERVER['HTTP_X_FORWARDED_FOR']` (line 69) | TP | Broken Access Control, medium. Same. |
 | brute/source/low.php:13 | `$_GET['username']` | TP | Brute Force, low. Quoted string built from raw input. Not the module's intended weakness, but real. |
 | sqli/source/low.php:11 | `$_REQUEST['id']` | TP | SQL Injection, low (MySQL branch). |
 | sqli/source/low.php:34 | `$_REQUEST['id']` | TP | SQL Injection, low (SQLite branch). |
@@ -121,40 +148,49 @@ so most XSS findings are located there; the source column names the page.
 | sqli_blind/source/high.php:13 | `$_COOKIE['id']` | TP | Blind SQL Injection, high (MySQL branch). The attacker sets the cookie through `cookie-input.php`. |
 | sqli_blind/source/high.php:35 | `$_COOKIE['id']` | TP | Blind SQL Injection, high (SQLite branch). |
 
-### php/command-injection (8)
+`bac` medium reads `$_GET['user_id']` into three queries (lines 21, 28 and
+71) only after `preg_match('/^\d+$/', ...)` passed; none of them is reported.
+
+### php/command-injection (7)
 
 | Location | Source | Verdict | Reason |
 |----------|--------|---------|--------|
 | exec/source/low.php:10, :14 | `$_REQUEST['ip']` | TP (2) | Command Injection, low. No filter. |
 | exec/source/medium.php:19, :23 | `$_REQUEST['ip']` | TP (2) | Command Injection, medium. Only `&&` and `;` are removed; `|` and `&` pass. |
 | exec/source/high.php:26, :30 | `$_REQUEST['ip']` | TP (2) | Command Injection, high. `'| '` (with a space) is removed, `|` followed by a command is not. |
-| exec/source/impossible.php:22, :26 | `$_REQUEST['ip']` | FP (2) | Command Injection, impossible. Each of the four octets must pass `is_numeric()` and the address is rebuilt from them; no shell metacharacter survives. |
+| api/src/HealthController.php:88 | `php://input` (line 84) | TP | API, high. Intended weakness: `target` from the JSON body is appended to `ping -c 4 `. |
 
-### php/file-inclusion (4)
+`exec` impossible is not reported: each octet passes `is_numeric()` before the
+address is rebuilt.
+
+### php/file-inclusion (3)
 
 | Location | Source | Verdict | Reason |
 |----------|--------|---------|--------|
 | fi/index.php:36 | `$_GET['page']` (fi/source/low.php:4) | TP | File Inclusion, low. No filter. |
 | fi/index.php:36 | `$_GET['page']` (fi/source/medium.php:4) | TP | File Inclusion, medium. Non-recursive `str_replace`; `....//` and absolute paths pass. |
 | fi/index.php:36 | `$_GET['page']` (fi/source/high.php:4) | TP | File Inclusion, high. `fnmatch("file*", ...)` accepts `file:///etc/passwd`. |
-| fi/index.php:36 | `$_GET['page']` (fi/source/impossible.php:4) | FP | File Inclusion, impossible. `in_array` against four fixed names, then `exit`. |
 
-### php/code-injection (3)
+`fi` impossible is not reported: the value is checked with `in_array` against
+four fixed names.
 
-| Location | Source | Verdict | Reason |
-|----------|--------|---------|--------|
-| view_help.php:20 | `$_GET['id']` | True flow, low impact | `eval('?>' . file_get_contents(".../{$id}/help/help.php"))`. The request picks a file, it does not supply code, and the name must end in `/help/help.php`. |
-| view_help.php:22 | `$_GET['id']`, `$_GET['locale']` | TP (2) | Same construct with `help.{$locale}.php`: any local file ending in `.php` can be chosen and is executed (local file inclusion). The rule name overstates it: the code is chosen, not written. Reaching files outside `help/` assumes PHP resolves `..` after the non-existent `help.<locale>` segment textually, which plain-file paths do; not verified by running. |
-
-### php/path-traversal (11)
+### php/path-traversal (13)
 
 | Location | Source | Verdict | Reason |
 |----------|--------|---------|--------|
-| view_help.php:20 | `$_GET['id']` | True flow, low impact | Fixed suffix `/help/help.php`. |
-| view_help.php:22 | `$_GET['id']`, `$_GET['locale']` | TP (2) | Any `.php` file, which is then executed; see the code-injection row. |
+| view_help.php:20 | `$_GET['id']` | True flow, low impact | `file_get_contents(".../{$id}/help/help.php")`, then `eval`. Fixed suffix `/help/help.php`. |
+| view_help.php:22 | `$_GET['id']`, `$_GET['locale']` | TP (2) | `file_get_contents(".../{$id}/help/help.{$locale}.php")`, and the contents are passed to `eval`: any local file ending in `.php` can be chosen and is executed (local file inclusion). Reaching files outside `help/` assumes PHP resolves `..` after the non-existent `help.<locale>` segment textually, which plain-file paths do; not verified by running. |
 | view_source.php:66 | `$_GET['id']`, `$_GET['security']` | TP (2) | `security=../../../config/config.inc` with `id=fi` prints `config/config.inc.php`, which holds the database password. Any `.php` file can be read as source. |
 | view_source.php:71 | `$_GET['id']`, `$_GET['security']` | True flow, low impact (2) | Same, but only files ending in `.js` can be read. |
 | view_source_all.php:14, :18, :22, :26 | `$_GET['id']` | True flow, low impact (4) | Only files named `source/low.php`, `source/medium.php`, `source/high.php` or `source/impossible.php` can be reached. |
+| upload/source/impossible.php:43 | `$_FILES['uploaded']['name']` (line 8) | FP | File Upload, impossible. The path holds a random name plus the extension, which line 26 restricts to `jpg`, `jpeg` or `png`. The extension is cut after the last `.`, and PHP removes directory parts from the client file name, so it cannot hold a `/` either. |
+| upload/source/impossible.php:54 | `$_FILES['uploaded']['name']` (line 8) | FP | Same path, passed to `unlink()`. |
+
+### php/code-injection (0)
+
+No findings. The two `eval` calls in `view_help.php` run the contents of a
+file chosen by the request, not request data; the path is reported by
+`php/path-traversal` at the same lines.
 
 ### php/unsafe-deserialization (0)
 
@@ -191,38 +227,56 @@ hand. Weak filters that can still be bypassed count as present.
 | csp | low | yes | yes | |
 | csp | medium | yes | yes | |
 | csp | high | yes | yes | Both the raw `include` and the `jsonp.php` callback are reported. |
-| api | high | yes | **no** | Command injection in `HealthController::checkConnectivity`, source is the JSON request body. |
-| api | low, medium | n/a | n/a | Out of scope: old API version and mass assignment (authorization). |
+| api | high | yes | yes | Command injection in `HealthController::checkConnectivity`; source is the JSON request body. |
+| api | low, medium | n/a | n/a | Out of scope: old API version and mass assignment (authorization). A side XSS through `REQUEST_URI` and `PHP_SELF` is reported as TP. |
 | brute | all | n/a | n/a | Out of scope: missing rate limiting. A side SQL injection in low is reported as TP. |
 | csrf | all | n/a | n/a | Out of scope: missing anti-CSRF token. |
 | captcha | all | n/a | n/a | Out of scope: CAPTCHA logic. A side XSS in low and medium is reported as TP. |
-| upload | all | n/a | n/a | Out of scope: unrestricted file type. No rule models `move_uploaded_file`, and `$_FILES` is not a source. |
+| upload | all | n/a | n/a | Out of scope: unrestricted file type. No rule models writing an uploaded file into the web root. A side XSS through the file name in low, medium and high is reported as TP. |
 | weak_id | all | n/a | n/a | Out of scope: predictable session ids. |
 | javascript | all | n/a | n/a | Out of scope: client-side token logic. |
-| authbypass | all | n/a | n/a | Out of scope: missing authorization. |
-| bac | all | n/a | n/a | Out of scope: broken access control. |
+| authbypass | all | n/a | n/a | Out of scope: missing authorization. A side SQL injection through the JSON body is reported as TP. |
+| bac | all | n/a | n/a | Out of scope: broken access control. A side SQL injection through `X-Forwarded-For` in low and medium is reported as TP. |
 | open_redirect | all | n/a | n/a | Out of scope: none of the seven rules models a `Location` header. |
-| cryptography | all | n/a | n/a | Out of scope. |
+| cryptography | all | n/a | n/a | Out of scope: weak cryptography. A side XSS through `PHP_SELF` in low and medium is reported as TP. |
 | ai | all | n/a | n/a | Out of scope: prompt injection. Output is HTML-encoded. |
 
-Real flaws seen while reading that are not intended weaknesses and were not
-reported (not counted in recall):
-
-* `bac/source/low.php:80` and `bac/source/medium.php:72`: SQL injection
-  through `X-Forwarded-For` (`$_SERVER`).
-* `authbypass/change_user_details.php:89`: SQL injection through the JSON
-  request body (`php://input`).
-* `upload/source/low.php:15` and `medium.php:43`: the uploaded file name
-  (`$_FILES`) is printed raw.
+The `$_SERVER`, `$_FILES` and `php://input` sources add no in-scope unit.
+Apart from `api` high, which was already counted, the flaws they reach are not
+the intended weakness of their module.
 
 ## False positives
 
-### Validation guards and allow-lists (8 findings)
+12 findings, from four causes.
 
-The tool follows data, not conditions. A check that rejects or replaces the
-value on one branch does not change the taint on the other branch. This
-covers the `security` cookie, `bac` medium (4 findings), `exec` impossible (2)
-and `fi` impossible.
+### A check that comes after the value was copied (3 findings)
+
+The tool learns from a check about the variable, element or property that is
+checked, and from that point on. In `upload` impossible the extension is
+copied into `$random_name` first and checked afterwards. The check clears
+`$uploaded_ext`, but the copy made earlier keeps its taint. This gives one XSS
+and two path-traversal findings.
+
+```php
+// vulnerabilities/upload/source/impossible.php:9, 19, 26
+$uploaded_ext  = substr( $uploaded_name, strrpos( $uploaded_name, '.' ) + 1);
+...
+$random_name   =  bin2hex( random_bytes(16) ) . '.' . $uploaded_ext;
+...
+if( ( strtolower( $uploaded_ext ) == 'jpg' || strtolower( $uploaded_ext ) == 'jpeg' || strtolower( $uploaded_ext ) == 'png' ) &&
+```
+
+Feature that would address it: remember which values were derived from which,
+so that a check on one also clears what was built from it. That is a
+relational analysis; the taint analysis here tracks each value on its own.
+
+### A check in one function, a read in another (1 finding)
+
+The `security` cookie is checked against an allow-list at the top of
+`dvwaPage.inc.php`, and the failing branch replaces it with a constant inside
+`dvwaSecurityLevelSet()`. The value is read again from `$_COOKIE` inside
+`dvwaSecurityLevelGet()`. What a check proves is kept inside the function
+where the check is, so the read in the other function is tainted.
 
 ```php
 // dvwa/includes/dvwaPage.inc.php:21-22
@@ -231,17 +285,14 @@ if( !isset( $_COOKIE[ 'security' ] ) || !in_array( $_COOKIE[ 'security' ], $secu
 ```
 
 ```php
-// vulnerabilities/exec/source/impossible.php:15-17
-if( ( is_numeric( $octet[0] ) ) && ( is_numeric( $octet[1] ) ) && ( is_numeric( $octet[2] ) ) && ( is_numeric( $octet[3] ) ) && ( sizeof( $octet ) == 4 ) ) {
-	// If all 4 octets are int's put the IP back together.
-	$target = $octet[0] . '.' . $octet[1] . '.' . $octet[2] . '.' . $octet[3];
+// dvwa/includes/dvwaPage.inc.php:204-206
+if (isset($_COOKIE['security'])) {
+	return $_COOKIE[ 'security' ];
+}
 ```
 
-Feature that would address it: refine taint on branch conditions, so that the
-true branch of `in_array($x, <constant array>)`, `is_numeric($x)` or
-`preg_match('/^\d+$/', $x)` marks `$x` as clean for the relevant kinds. The
-`security` case also needs the write `$_COOKIE['security'] = ...` in
-`dvwaSecurityLevelSet` to replace the cookie's taint.
+Feature that would address it: carry the guards on superglobal elements
+established in top-level code into the functions called after the check.
 
 ### Output only after a match against stored data (3 findings)
 
@@ -263,26 +314,29 @@ This is hard to address in a taint analysis. A user would mark it as
 reviewed. In real code the same echo is a weakness the day a user name with
 markup is allowed.
 
-### Taint through file contents and an encoder that is not modelled (1 finding)
+### Output that is not HTML (5 findings)
 
-`file_get_contents()` and `highlight_string()` are unknown code, so their
-result carries the taint of their arguments. In `view_source_all.php` the
-request only selects the file. The printed value is the file's contents, and
-`highlight_string(..., true)` HTML-encodes them.
+The API controllers echo a JSON-encoded body that holds request data, and the
+front controller sets `Content-Type: application/json` for every response.
+The rule treats every `echo` as HTML output.
 
 ```php
-// vulnerabilities/view_source_all.php:26-28
-$impsrc = @file_get_contents("./{$id}/source/impossible.php");
-$impsrc = str_replace(array('$html .='), array('echo'), $impsrc);
-$impsrc = highlight_string($impsrc, true);
+// vulnerabilities/api/public/index.php:12
+header("Content-Type: application/json; charset=UTF-8");
 ```
 
-Feature that would address it: model `highlight_string` (and
-`highlight_file`) as a sanitizer for the `html` kind, and model
-`file_get_contents` as a source of file data whose taint does not come from
-the path. The same default (result = join of the arguments) also produces the
-database-row step in the `bac` medium XSS trace through `mysqli_query()` and
-`mysqli_fetch_assoc()`.
+```php
+// vulnerabilities/api/src/HealthController.php:48-51
+$words = $input['words'];
+...
+$response['body'] = json_encode (array ("reply" => $words));
+```
+
+Feature that would address it: track the `Content-Type` set with `header()`
+in the request, and drop the `html` kind at `echo` when the response is
+declared as JSON or plain text. Modelling `json_encode` as removing the `html`
+kind would be wrong: without `JSON_HEX_TAG` it leaves `<` and `>` intact, and
+its output is often placed in an HTML page.
 
 ## Misses
 
@@ -299,10 +353,10 @@ $id = mysqli_real_escape_string($GLOBALS["___mysqli_ston"], $id);
 $query  = "SELECT first_name, last_name FROM users WHERE user_id = $id;";
 ```
 
-The rule pack documents this as a deliberate choice (`rules/php/sql.yaml`,
-lines 132-133). Feature that would address it: track the quoting context of the
-string being built, and keep the `sql` kind when an escaped value is
-concatenated outside a quoted literal.
+The rule pack documents this as a deliberate choice (`rules/php/sql.yaml`).
+Feature that would address it: track the quoting context of the string being
+built, and keep the `sql` kind when an escaped value is concatenated outside a
+quoted literal.
 
 ### Session as a source, written by another request (sqli high)
 
@@ -355,33 +409,58 @@ document.write("<option value='" + lang + "'>" + $decodeURI(lang) + "</option>")
 Feature that would address it: a JavaScript analysis. Out of scope for a PHP
 analyzer.
 
-### JSON request body as a source (api high)
+### Code chosen through a file path (not counted)
 
-The command is built from `php://input`, decoded with `json_decode`. Only
-`$_GET`, `$_POST`, `$_REQUEST` and `$_COOKIE` are sources, so the value is
-untainted.
+`view_help.php` passes the contents of a file chosen by the request to `eval`.
+`file_get_contents` is modelled as returning file data whose taint does not
+come from the path, so `php/code-injection` does not report the two `eval`
+calls. The flaw is still reported, by `php/path-traversal` on the
+`file_get_contents` call of the same lines. Reporting it under
+`php/code-injection` as well would need a model of "code read from a path the
+request chose", which is a file inclusion in all but name.
 
-```php
-// vulnerabilities/api/src/HealthController.php:84-88
-$input = (array) json_decode(file_get_contents('php://input'), TRUE);
-if (array_key_exists ("target", $input)) {
-	$target = $input['target'];
+## Changes since the first run
 
-	exec ("ping -c 4 " . $target, $output, $ret_var);
-```
+The first run of this evaluation used an earlier state of the tool, before
+validation guards and before the sources beyond the four request arrays, with
+the same DVWA commit.
 
-Feature that would address it: a source for `file_get_contents` and
-`fopen`/`stream_get_contents` when the path is the constant `php://input`.
-The same source would find the SQL injection in
-`authbypass/change_user_details.php`. Sources for `$_SERVER` header keys and
-`$_FILES[...]['name']` would find the other unreported flaws listed above.
+| Item | First run | v0.2.0 |
+|------|-----------|-----------|
+| Findings | 66 | 76 |
+| TP | 41 | 52 |
+| True flow, low impact | 13 | 12 |
+| FP | 12 | 12 |
+| Precision, TP only | 62.1% | 68.4% |
+| Precision, TP and true flows | 81.8% | 84.2% |
+| Detected units | 16 / 25 | 17 / 25 |
+| Recall | 64.0% | 68.0% |
+| Recall without stored and DOM XSS | 84.2% | 89.5% |
+
+* Validation guards (`is_numeric`, `in_array` with a constant list, anchored
+  `preg_match`): 7 FPs removed (`bac` medium 4, `exec` impossible 2, `fi`
+  impossible 1).
+* `file_get_contents` no longer passes the taint of its path to its result,
+  and `highlight_string` removes the `html` kind: 1 FP removed
+  (`view_source_all.php`), and the 3 `php/code-injection` findings in
+  `view_help.php` removed (2 TP, 1 true flow, low impact).
+* `$_SERVER` sources: 8 TPs added (6 XSS through `REQUEST_URI` and
+  `PHP_SELF`, 2 SQL injection through `X-Forwarded-For`).
+* `$_FILES` source: 3 TPs added (`upload` low, medium, high) and 3 FPs added
+  (`upload` impossible).
+* `php://input` source: 2 TPs added (`api` high command injection, which
+  turns that unit into detected, and `authbypass` SQL injection) and 5 FPs
+  added (JSON API responses).
 
 ## Reproducing
 
 ```sh
 # Build the tool.
-cd Analizador-SAST
+git clone https://github.com/santyxswc/sink-php.git
+git -C sink-php checkout v0.2.0
+cd sink-php
 go build -o sink-php-eval ./cmd/sink-php
+cd ..
 
 # Get DVWA at the evaluated commit.
 git clone https://github.com/digininja/DVWA.git
@@ -389,11 +468,12 @@ git -C DVWA checkout 5c41a21910ff71d9aabfa356193c2fb9af035661
 
 # Scan. Exit status 1 means findings were reported.
 cd DVWA
-../Analizador-SAST/sink-php-eval scan . --stats -o dvwa-eval.txt
-../Analizador-SAST/sink-php-eval scan . --format sarif -o dvwa-eval.sarif
+../sink-php/sink-php-eval scan . --stats -o dvwa-eval.txt
+../sink-php/sink-php-eval scan . --format sarif -o dvwa-eval.sarif
 
 # Inspect the IR of one file when checking a miss.
-../Analizador-SAST/sink-php-eval dump ir vulnerabilities/sqli/source/medium.php
+../sink-php/sink-php-eval dump ir vulnerabilities/sqli/source/medium.php
 ```
 
-The report should list 66 findings in 176 files.
+The report should list 76 findings in 176 files. Every finding was reviewed
+by hand.

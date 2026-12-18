@@ -1,6 +1,6 @@
 # Design
 
-This document describes the intermediate representation (IR) the analysis runs on, how the PHP frontend lowers a syntax tree into it, and the taint analysis that runs on the IR. The reasons behind the IR are in the architecture decision records under [`docs/adr`](adr/), in particular [ADR 0002](adr/0002-intermediate-representation.md).
+This document describes the intermediate representation (IR) the analysis runs on, how the PHP frontend lowers a syntax tree into it, the taint analysis that runs on the IR, how Laravel and Blade templates are handled, and how findings become reports. The reasons behind the IR are in the architecture decision records under [`docs/adr`](adr/), in particular [ADR 0002](adr/0002-intermediate-representation.md). The format of the rule files is in [Writing rule files](rules.md).
 
 Source references: the IR is in `internal/ir`, the lowering is in `internal/adapters/phpfrontend` (`lower.go`, `lower_stmt.go`, `lower_expr.go`). The golden files in `testdata/ir` pair PHP input with the printed IR.
 
@@ -410,7 +410,7 @@ The golden files that the test suite compares against are in `testdata/ir`, one 
 
 The taint analysis is a forward dataflow analysis over the IR. It analyzes every function of the scanned files, writes a summary of what each function does with its inputs, and uses the summaries at call sites, so taint is followed across functions, methods, closures and `include` statements. Which APIs are sources, sinks, sanitizers and propagators comes from a model loaded from rule files ([ADR 0003](adr/0003-rule-format.md)); the engine knows nothing about PHP names. A finding is one source reaching one sink of a kind that the data is still tainted for.
 
-Source references: the solver is `internal/dataflow/solve.go`. The analysis is in `internal/taint`: `model.go` (the model), `fact.go` (abstract values), `transfer.go` (one function), `engine.go` (summaries and the fixpoint), `program.go` (the index of the program) and `include.go` (includes and globals). `engine_test.go` states the guaranteed behaviour as PHP snippets with the findings they must produce.
+Source references: the solver is `internal/dataflow/solve.go`. The analysis is in `internal/taint`: `model.go` (the model), `fact.go` (abstract values), `transfer.go` (one function), `guard.go` (validation checks), `engine.go` (summaries and the fixpoint), `program.go` (the index of the program) and `include.go` (includes and globals). `engine_test.go` states the guaranteed behaviour as PHP snippets with the findings they must produce.
 
 ### The dataflow solver
 
@@ -419,6 +419,8 @@ Source references: the solver is `internal/dataflow/solve.go`. The analysis is i
 Blocks are numbered in reverse postorder. The worklist is a heap that yields the lowest block id first, so predecessors are visited before successors except around loops. A block is analyzed again only when the join into it changed its state. The result is the state on entry to every block and, for each block, whether any path reaches it. Unreachable blocks keep the zero state and are not reported on.
 
 States are values. The solver gives the same state to several blocks, so `Join` and `Transfer` return new states and never change their inputs. An exceptional edge carries the state after the block, like a normal edge. This matches the IR, where every block of a `try` body lists its handlers ([Exceptional edges](#exceptional-edges)).
+
+An analysis may also implement `Refiner`. Its `Refine(block, succ, out)` returns the state that flows along one edge, in place of the state after the block. For a branch, successor 0 is the edge taken when the condition holds. The taint analysis uses it to learn from checks ([Validation guards](#validation-guards)). Exceptional edges are not refined: a handler may be reached before the check ran. An analysis may also implement `Stopper`, to say that control never leaves a block the normal way, for a block that calls a function that never returns. The state after such a block goes to its handlers and to no other successor.
 
 Termination needs a join that is monotone over a lattice of finite height. As a defence the solver stops after 1000 visits per block of the function and returns an error. The taint analysis counts such functions in `Stats.NotSolved` and uses the states reached so far.
 
@@ -456,9 +458,9 @@ Reading a field returns the whole fact joined with the fact of that field, so ta
 
 A cell tracks at most 16 fields. A field written past that bound is joined into the whole fact. When a join would exceed the bound, all fields fold into the whole fact. A field that the whole fact already covers is not kept, which also keeps this fold from undoing itself on the next join.
 
-**State.** A `state` maps a variable to its cell. Only tainted variables have an entry. Keys are `$name` for variables, `t<N>` and `m<N>` for temporaries and merge locals, `c:class::name` for static properties, and `*` for the wildcard entry ([Transfer functions](#transfer-functions)).
+**State.** A `state` maps a variable to its cell. Only tainted variables have an entry. Keys are `$name` for variables, `t<N>` and `m<N>` for temporaries and merge locals, `c:class::name` for static properties, and `*` for the wildcard entry ([Transfer functions](#transfer-functions)). Keys that start with `g:` are not taint: they are validation guards, and a state joins them by a different rule ([Validation guards](#validation-guards)).
 
-**Finite height.** Within one function the keys of a state come from the program text, a cell has at most 16 fields, a fact has at most 8 origins per label, and a kind set has at most 32 bits. Joining only adds to these. The lattice is therefore finite and the solver reaches a fixpoint.
+**Finite height.** Within one function the keys of a state come from the program text, a cell has at most 16 fields, a fact has at most 8 origins per label, and a kind set has at most 32 bits. Joining only adds to taint, and it only removes from guards, so each part moves one way. The lattice is therefore finite and the solver reaches a fixpoint.
 
 ### Transfer functions
 
@@ -480,12 +482,14 @@ A cell tracks at most 16 fields. A field written past that bound is joined into 
 | `include` | The path is checked as a sink of the `include` construct, then the included files are followed ([Includes and globals](#includes-and-globals)). The result is clean. |
 | `global $x` | The variable gets what the global store holds for it, replacing what was there ([Includes and globals](#includes-and-globals)). |
 | `static $x = a` | The taint of `a`. |
-| closure | Records what the closure captures. The result is clean ([Calls and summaries](#calls-and-summaries)). |
+| closure | Records what the closure captures. The result is clean. The closure is summarized over its parameters, and a call through a variable that holds it uses that summary ([Calls and summaries](#calls-and-summaries)). |
 | `iter` | `valid` is clean. `key` is the taint of the keys: for a variable that holds an array the program built, the whole fact only, so the keys are clean unless the whole array is tainted; for a source such as `$_GET`, or an access with a path, all the taint. Any other step is the taint of the iterated value. |
 | `yield` | The yielded value is recorded in the summary as returned. The key is ignored. The value sent in is clean. |
 | `catch` | The exception variable is clean. Exceptions do not carry taint. |
 | `var-read` (`$$n`) | The join of the taint of every variable in scope, and of the wildcard entry. The name is unknown, so it may be any of them. |
 | `var-write` (`$$n = v`, `extract($a)`) | The taint of the value is added to the wildcard entry `*`. |
+
+Every read of a named place consults the guards about it, and every write to a place forgets them ([Validation guards](#validation-guards)). The table leaves this out.
 
 The wildcard entry is never cleared, and every read of a named variable includes it. After `extract($_GET)` or `$$name = ...`, a read of any variable is tainted, including one that was assigned a constant afterwards. The trace then shows the `extract()` step:
 
@@ -538,11 +542,60 @@ ex.php:8:1: Untrusted data from `$_GET["q"]` reaches `echo` [php/reflected-xss]
 
 ### Sources, sinks and flows
 
-The model has four kinds of entries. A matcher selects the calls an entry applies to: a function by name, a method by class and name, or a construct. Names compare in lower case without a leading backslash.
+The model has sources, sinks, flows and guards, written in rule files ([Writing rule files](rules.md)), and three kinds of entries that only code can state ([Laravel and Blade](#laravel-and-blade)). A matcher selects the calls an entry applies to: a function by name, a method by class and name, or a construct. Names compare in lower case without a leading backslash.
 
-**Sources by variable.** A read of a variable named by a source, such as `$_GET`, `$_GET['id']` or `$_GET['a']['b']`, is always tainted for the kinds of the source. The state is not consulted. A write to such a variable is ignored. The first trace step is `user input enters through` followed by the expression.
+**Sources by variable.** A read of a variable named by a source, such as `$_GET`, `$_GET['id']` or `$_GET['a']['b']`, is tainted for the kinds of the source. The taint cells of the state are not consulted, and a write to such a variable adds no taint. Only guards apply to it ([Validation guards](#validation-guards)). The first trace step is `user input enters through` followed by the expression.
 
-**Sources by call.** The return value of a matched call is tainted. The step is `user input is returned by`.
+Several sources may name the same variable. Each applies with its own `keys`, and a read is a source if any of them matches. A variable source may list `keys`. The read is then a source only if the path has a string key written in the code that is in the list. A key that ends in `*` matches by prefix. `$_SERVER` holds request headers next to values that the server sets, so its source lists `HTTP_*`, `REQUEST_URI`, `QUERY_STRING` and a few more. `$_FILES` lists `name`, `type` and `full_path`, and not `tmp_name` or `size`. Any key of the path counts, so `$_FILES['f']['name']` matches. A read with a computed key, a read of the whole variable and a copy of it are not sources:
+
+```php
+<?php
+echo $_SERVER['HTTP_USER_AGENT'];
+echo $_SERVER['SERVER_NAME'];
+echo $_SERVER[$k];
+$s = $_SERVER;
+echo $s['HTTP_HOST'];
+echo $_FILES['f']['name'];
+echo $_FILES['f']['tmp_name'];
+```
+
+```text
+s.php:2:1: Untrusted data from `$_SERVER["HTTP_USER_AGENT"]` reaches `echo` [php/reflected-xss]
+    echo $_SERVER['HTTP_USER_AGENT'];
+      1. s.php:2  user input enters through `$_SERVER["HTTP_USER_AGENT"]`
+      2. s.php:2  reaches `echo`
+s.php:7:1: Untrusted data from `$_FILES["f"]["name"]` reaches `echo` [php/reflected-xss]
+    echo $_FILES['f']['name'];
+      1. s.php:7  user input enters through `$_FILES["f"]["name"]`
+      2. s.php:7  reaches `echo`
+```
+
+`$s['HTTP_HOST']` on line 6 is a miss: the copy of `$_SERVER` is a clean array.
+
+**Sources by call.** The return value of a matched call is tainted. The step is `user input is returned by`. A call source may be limited to a call whose argument is a given string literal, compared without regard to case. The shipped model uses it for the request body: `file_get_contents('php://input')`, `fopen('php://input', ...)` and `file('php://input')` are sources, and the same functions on any other path are not. The step shows the literal, as in ``user input is returned by `file_get_contents("php://input")` ``. A stream opened on `php://input` is tainted, so what `fgets` reads from it is too, by the rule for unknown code.
+
+The functions that read a file do not pass the taint of the path to what they return. `file_get_contents($_GET['p'])` is a sink for the `path` kind, and its result is clean. The model lists `file_get_contents`, `file`, `file_exists`, `is_file`, `is_dir` and `filesize` as flows that remove every kind. What a file holds is a second-order source, which the analysis does not follow ([What the analysis does not do](#what-the-analysis-does-not-do)).
+
+```php
+<?php
+$body = file_get_contents('php://input');
+echo $body;
+echo file_get_contents($_GET['p']);
+```
+
+```text
+b.php:3:1: Untrusted data from `file_get_contents("php://input")` reaches `echo` [php/reflected-xss]
+    echo $body;
+      1. b.php:2  user input is returned by `file_get_contents("php://input")`
+      2. b.php:2  assigned to `$body`
+      3. b.php:3  reaches `echo`
+b.php:4:6: Untrusted data from `$_GET["p"]` reaches `file_get_contents()` [php/path-traversal]
+    echo file_get_contents($_GET['p']);
+      1. b.php:4  user input enters through `$_GET["p"]`
+      2. b.php:4  reaches `file_get_contents()`
+```
+
+The path reaches the sink of `file_get_contents`, and the `echo` of its result is not reported.
 
 **Sinks.** A sink says which argument position of a matched call must not receive data tainted for one kind. The position is an index or all arguments. A position is matched against the arguments of the call as follows.
 
@@ -554,7 +607,7 @@ Constructs are sinks the same way. For `include` the path is the checked argumen
 
 **Flows.** A flow moves taint from a position (an argument, all arguments or the receiver) to the return value or to the receiver, removing some kinds on the way. A sanitizer is a flow that removes kinds. A propagator removes none. A flow to the receiver is a weak write: it adds to the receiver and removes nothing from it.
 
-**Unknown code.** A call that no function of the program declares and that no entry of the model sources or flows is unknown code. Its result is the join of the taint of every argument and of the receiver. The step is `returned by`. A call whose callee is computed (`$f($x)`, `$obj->$m()`) is unknown code. Arguments and the receiver are not changed by the call. An entry that only names the call as a sink does not stop the default, so `$db->query($x)` gives a tainted result when `$x` is tainted. An entry that is a source or a flow does stop it: the result is only what the entries say. This is why a function that is modelled as returning a number, such as `count`, is listed in the model as a flow that removes every kind.
+**Unknown code.** A call that no function of the program declares and that no entry of the model sources or flows is unknown code. Its result is the join of the taint of every argument and of the receiver. The step is `returned by`. A call whose callee is computed (`$obj->$m()`, or `$f($x)` where `$f` does not hold exactly one known closure) is unknown code. Arguments and the receiver are not changed by the call. An entry that only names the call as a sink does not stop the default, so `$db->query($x)` gives a tainted result when `$x` is tainted. An entry that is a source or a flow does stop it: the result is only what the entries say. This is why a function that is modelled as returning a number, such as `count`, is listed in the model as a flow that removes every kind.
 
 **Method matching.** The receiver class of a call is known in these cases only:
 
@@ -571,9 +624,261 @@ With an unknown receiver, an entry applies only when it has `unknown-receiver: m
 
 The model applies when the program does not declare the callee. If it does, the summary is used and the entries of the model for that name are not consulted. The exception is a callee guessed from the method name, below.
 
+### Validation guards
+
+A branch condition tells something about a value on one of its two edges. On the edge where `is_numeric($id)` held, `$id` is a number. The analysis keeps what it understands of this and drops it again when the value changes or the paths join. The code is `internal/taint/guard.go`, the hook in the solver is `Refiner`, and the functions that count as checks are the `guards` of the rule files (`rules/php/guards.yaml`).
+
+```php
+<?php
+$id = $_GET['id'];
+if (is_numeric($id)) {
+    echo $id;
+}
+echo $id;
+```
+
+```text
+ga.php:6:1: Untrusted data from `$_GET["id"]` reaches `echo` [php/reflected-xss]
+    echo $id;
+      1. ga.php:2  user input enters through `$_GET["id"]`
+      2. ga.php:6  reaches `echo`
+```
+
+The `echo` on line 4 is clean. The one on line 6 is reported, because the paths that skipped the `if` also reach it.
+
+**Which conditions are understood.** When a function is created, `findGuards` looks at every block that ends in a branch on a temporary and at the instruction that computed it. Three shapes count.
+
+| Condition | What it says |
+| --- | --- |
+| A call to a guard function of the model, `is_numeric($x)` | On the true edge, argument `arg` is harmless for the kinds in `removes`. |
+| `$x == c`, `$x === c`, and the other order | On the edge where they are equal, `$x` is the constant. It is clean for every kind. |
+| `$x != c`, `$x !== c`, `$x <> c` | The same, on the false edge. |
+
+The checked operand must be a variable, a property, a static property or an element with a key written in the code: `$id`, `$row['id']`, `$o->age`, `$_GET['id']`. A temporary, a computed key (`$a[$k]`) or a call result is not checkable.
+
+The operand may also be a case-folded copy. `strtolower($ext) == 'jpg'` is a check on `$ext`, and so is `in_array(strtolower($ext), [...])`. The functions are `strtolower`, `strtoupper`, `mb_strtolower`, `mb_strtoupper`, `lcfirst` and `ucfirst`, and the copy must be made in the same block as the check, with no write to the argument in between.
+
+A comparison pins the value only when the constant leaves no room for PHP's loose rules. `===` pins to any string, integer or float constant. `==` pins only to a string that does not look like a number. A string that starts with a digit, a sign or a dot, once white space is trimmed, is treated as a number, and so is the empty string. Loose comparison with a number, `true`, `false` or `null` never pins. Before PHP 8, `"1 OR 1=1" == 1` is true, `"abc" == 0` is true, and any non-empty string equals `true`. A numeric string compares as a number, so `$x == '10'` also holds for `"1e1"`. `$d == 1` therefore teaches nothing:
+
+```php
+<?php
+$d = $_GET['d'];
+if ($d == 1) {
+    echo $d;
+}
+$e = $_GET['e'];
+if ($e === 1 || $e === 'x') {
+    echo $e;
+}
+```
+
+```text
+cmp.php:4:5: Untrusted data from `$_GET["d"]` reaches `echo` [php/reflected-xss]
+    echo $d;
+      1. cmp.php:2  user input enters through `$_GET["d"]`
+      2. cmp.php:4  reaches `echo`
+```
+
+Compound conditions need no code of their own, because the lowering already turns them into edges ([Conditions](#statements)). `!` swaps the targets, `a && b` tests `a` and then `b`, `a || b` is the dual. Each operand is a branch, so each gets its own refinement. `a ? b : c` and `while` use the same conditions.
+
+```php
+<?php
+$page = $_GET['page'];
+if ($page !== 'home' && $page !== 'about') {
+    exit;
+}
+echo $page;
+```
+
+```text
+0 findings in 1 file
+```
+
+The fall-through is reached on two edges, one where `$page === 'home'` and one where `$page === 'about'`. Each edge cleans the variable, and the union of two clean states is clean. `switch` tests each case value with `==` against the subject, so `case 'a': case 'b':` reaches its body from two tests, and `case '1':` pins nothing. The one place where `!` survives as an instruction is a branch on its value, as in `!is_numeric($id) ?: ...`. `findGuards` follows such a chain of `!` up to 4 deep (`maxNegations`).
+
+**Two mechanisms.** What the analysis does with a refinement depends on the place.
+
+1. A **whole variable** loses the kinds on that edge. `Refine` rewrites the cell of `$id` for the edge, taking the kinds out of every item of the fact. Nothing is left that a later join could bring back. This works also for the labels of a parameter, so a function that returns early on `!is_numeric($id)` has no sink for `$id` in its summary.
+2. An **element, a property or an element of a source** gets a guard. A cell cannot lose the taint of `$row['id']`, because that taint may also be part of `$row` as a whole, and `$_GET['id']` is tainted by definition. The state gets the key `g:` plus the place as written (`g:$row["id"]`, `g:$_GET["id"]`), whose cell holds the kinds the check covers. Every read of that place subtracts them. Reading `$copy = $row['id']` takes the guarded value, so `$copy` is clean.
+
+```php
+<?php
+if (ctype_digit($_GET['id'])) {
+    echo $_GET['id'];
+    echo $_GET['name'];
+}
+$row = ['id' => $_GET['i'], 'name' => $_GET['n']];
+if (is_numeric($row['id'])) {
+    echo $row['id'];
+    echo $row['name'];
+    $row['id'] = $_GET['again'];
+    echo $row['id'];
+}
+```
+
+```text
+gc.php:4:5: Untrusted data from `$_GET["name"]` reaches `echo` [php/reflected-xss]
+    echo $_GET['name'];
+      1. gc.php:4  user input enters through `$_GET["name"]`
+      2. gc.php:4  reaches `echo`
+gc.php:9:5: Untrusted data from `$_GET["n"]` reaches `echo` [php/reflected-xss]
+    echo $row['name'];
+      1. gc.php:6  user input enters through `$_GET["n"]`
+      2. gc.php:6  assigned to `$row`
+      3. gc.php:9  reaches `echo`
+gc.php:11:5: Untrusted data from `$_GET["again"]` reaches `echo` [php/reflected-xss]
+    echo $row['id'];
+      1. gc.php:10  user input enters through `$_GET["again"]`
+      2. gc.php:11  reaches `echo`
+```
+
+**Joins.** Taint is united at a join and guards are intersected. A path brings taint if any path brings it. A guard is a statement about every path: a check must have passed on all of them, or the value may be unchecked. `joinStates` therefore keeps a guard only for the kinds both states have, and drops it when none are shared. The first state to reach a block is taken as it is, so a guard only ever shrinks as more paths arrive, and the analysis still terminates. A whole variable needs no guard for this: the path that checked it has the taint removed, the other path has it, and the union has it.
+
+```php
+<?php
+$_GET['page'] = 'home';
+echo $_GET['page'];
+if ($cond) {
+    $_GET['lang'] = 'en';
+}
+echo $_GET['lang'];
+```
+
+```text
+gd.php:7:1: Untrusted data from `$_GET["lang"]` reaches `echo` [php/reflected-xss]
+    echo $_GET['lang'];
+      1. gd.php:7  user input enters through `$_GET["lang"]`
+      2. gd.php:7  reaches `echo`
+```
+
+A clean value stored in an element of a source replaces what the request sent: it sets a guard for all kinds on that element. Storing a tainted value there clears the guard. The guard on `$_GET['page']` holds on line 3 because every path to it stored the constant. The one on `$_GET['lang']` is lost at the join.
+
+**What forgets a guard.** A write to the whole variable, or through a key that is only known at run time, forgets every guard about the variable. A write to one element named in the code forgets only the guards about that element, and about the elements and properties inside it: after `$row['name'] = 'x'` the guard on `$row['id']` stays, after `$row = $_GET` it is gone. Writes are assignments, `foreach` targets and every other instruction that stores a result in the variable, and the weak writes of a call that may have changed an object. Guards do not cross a function, a closure or an include: they are not part of a summary, of what a closure captures, or of what an included file starts from.
+
+**`trusted` arguments.** `in_array($x, $list)` says nothing if the request chose `$list`. A guard may name `trusted` arguments, and the check counts only when each of them carries no taint on that edge. The check is made with the raw taint of the argument, with the guards of that argument left out. Only taint that comes from a source makes the list untrusted. A list held in a parameter or in a property (`$this->sortable`) is trusted: what it holds is the caller's business, and allow-lists are usually kept there. A local array literal and a class constant are trusted too.
+
+```php
+<?php
+$x = $_GET['x'];
+if (in_array($x, ['a', 'b'])) {
+    echo $x;
+}
+$y = $_GET['y'];
+if (in_array($y, $_GET['allowed'])) {
+    echo $y;
+}
+```
+
+```text
+ge.php:8:5: Untrusted data from `$_GET["y"]` reaches `echo` [php/reflected-xss]
+    echo $y;
+      1. ge.php:6  user input enters through `$_GET["y"]`
+      2. ge.php:8  reaches `echo`
+```
+
+**The pattern of `preg_match`.** A guard with `safe-pattern` counts only if that argument is a string literal and `harmlessPattern` accepts it. The check is syntactic and errs on the side of no. A pattern is accepted when all of these hold.
+
+* It has delimiters (any non-word character, with `()`, `{}`, `[]` and `<>` as pairs) and its flags are only `i`, `D`, `u` and `A`. `m`, `s` and `x` are refused.
+* The body starts with `^` or `\A` and ends with `$`, `\z` or `\Z`.
+* The body uses only letters, digits, `_` and `-`, the escapes `\d`, `\w`, `\.`, `\-` and `\_`, the quantifiers `+`, `*`, `?` and `{n}`, `{n,}`, `{n,m}`, plain groups `(...)`, and classes `[...]` of those characters and `.`. A class may not be negated.
+
+It refuses `|`, an unescaped `.`, `\s`, `\S`, `(?:...)`, a class with a space, a quote or `/`, and a pattern that is not anchored at both ends. `/^[a-z0-9_]+$/i`, `/^\d+$/`, `/^\w{1,32}$/` and `/\A[a-z]+\z/` are accepted. A range in a class must lie within the digits or within one case of the letters: `[a-z]` and `[0-9]` pass, and `[.-z]` and `[A-z]`, which span `<`, `/` and `?`, do not. The test `guard_test.go` lists both sets.
+
+```php
+<?php
+$z = $_GET['z'];
+if (preg_match('/^[a-z0-9_]+$/i', $z)) {
+    echo $z;
+}
+$w = $_GET['w'];
+if (preg_match('/^.+$/', $w)) {
+    echo $w;
+}
+```
+
+```text
+pm.php:8:5: Untrusted data from `$_GET["w"]` reaches `echo` [php/reflected-xss]
+    echo $w;
+      1. pm.php:6  user input enters through `$_GET["w"]`
+      2. pm.php:8  reaches `echo`
+```
+
+**Limits of guards.**
+
+* **A check kept in a variable is not seen.** `$ok = is_numeric($a); if ($ok)` branches on `$ok`, not on a call.
+* **A check inside a function of the program is not seen.** `function isId($v) { return is_numeric($v); }` does not make `isId($x)` a guard. Only the functions of the model count.
+* **A check on a transformed copy checks the copy**, unless the transformation is a case fold. `(int) $k === 5` says nothing about `$k`, and neither does `trim($k) == 'x'`.
+* **A value copied or derived before the check keeps its taint.** After `$copy = $b; if (strtolower($b) == 'jpg')`, `$copy` is still tainted.
+* **`$` matches before a final line break.** `/^[a-z]+$/` accepts `"abc\n"`. The check accepts this. Use the `D` flag or `\z` where a trailing newline matters.
+* **Only paths that end are cut.** A branch that ends in `return`, `throw`, `exit`, `die`, `break` or `continue` leaves the rest of the code with the check passed. So does a call to a function that never returns: the model lists `abort` and `dd` for Laravel. A function with that name that the program declares is an ordinary call. Another such function, for instance `wp_die()`, is an ordinary call too, so the code after `if (!is_numeric($c)) { wp_die(); }` is reached by the failing path.
+* **`match (true)` is not understood.** Its arms are compared with `===` against `true`, which pins nothing.
+* **More than 4 `!` in a row** (`!!!!!is_numeric($b) ?: ...`) are not followed.
+* **A copy of a whole array loses the guards of its elements.** After `ctype_digit($row['id'])`, `$copy = $row` makes `$copy['id']` tainted again.
+
+```php
+<?php
+$a = $_GET['a'];
+$ok = is_numeric($a);
+if ($ok) {
+    echo $a;
+}
+$b = $_GET['b'];
+$copy = $b;
+if (strtolower($b) == 'jpg') {
+    echo $copy;
+}
+$c = $_GET['c'];
+if (preg_match('/^[A-z]+$/', $c)) {
+    echo $c;
+}
+```
+
+```text
+gl.php:5:5: Untrusted data from `$_GET["a"]` reaches `echo` [php/reflected-xss]
+    echo $a;
+      1. gl.php:2  user input enters through `$_GET["a"]`
+      2. gl.php:5  reaches `echo`
+gl.php:10:5: Untrusted data from `$_GET["b"]` reaches `echo` [php/reflected-xss]
+    echo $copy;
+      1. gl.php:7  user input enters through `$_GET["b"]`
+      2. gl.php:8  assigned to `$copy`
+      3. gl.php:10  reaches `echo`
+gl.php:14:5: Untrusted data from `$_GET["c"]` reaches `echo` [php/reflected-xss]
+    echo $c;
+      1. gl.php:12  user input enters through `$_GET["c"]`
+      2. gl.php:14  reaches `echo`
+```
+
+A check on a case-folded copy, a function that never returns and a write to another element do not lose the guard:
+
+```php
+<?php
+$ext = $_GET['ext'];
+if (strtolower($ext) !== 'jpg') {
+    abort(422);
+}
+echo $ext;
+$row = ['id' => $_GET['i'], 'name' => $_GET['n']];
+if (is_numeric($row['id'])) {
+    $row['name'] = 'x';
+    echo $row['id'];
+    $row = $_GET;
+    echo $row['id'];
+}
+```
+
+```text
+gk.php:12:5: Untrusted data from `$_GET` reaches `echo` [php/reflected-xss]
+    echo $row['id'];
+      1. gk.php:11  user input enters through `$_GET`
+      2. gk.php:12  reaches `echo`
+```
+
 ### Calls and summaries
 
-**Labels.** At the entry of a function or method every parameter gets a `labelParam + i` item with all kinds, and `$this` gets a `labelThis` item. Closures, arrow functions and top-level code start from what they capture instead.
+**Labels.** At the entry of a function or method every parameter gets a `labelParam + i` item with all kinds, and `$this` gets a `labelThis` item. A closure or an arrow function starts from what it captures, and its parameters get labels like those of a function. Top-level code starts from what it captures.
+
+**Entry points.** A method of a class that the framework calls gets real taint on its parameters as well, with the step `request data enters through the parameter`. See [Controller actions](#controller-actions).
 
 **Summary.** After the fixpoint of its own dataflow, the analysis walks every reachable block once more, with `report` set. Sinks are checked and the summary is built in that pass. A summary records:
 
@@ -602,6 +907,7 @@ The model applies when the program does not declare the callee. If it does, the 
 | --- | --- |
 | `f()` | Functions of the program with that name. In a namespace the namespaced candidate comes first, then the global one. If several files declare the name, those of the calling file win. |
 | `C::m()`, `new C`, receiver of known class | The method of the class or, failing that, the nearest inherited one. |
+| `$f()`, where `$f` is a variable that is only ever assigned one closure of the function, or the temporary that creates it | That closure. |
 | `$x->m()`, class unknown | Every method of the program called `m`, if there are at most 3 and the name does not start with `__`. The callee is guessed, so the model is applied as well. |
 
 When the callee was guessed, a sink that a summary already reported for the call is not reported again through the model entry of the same kind. A wrapper such as `Db::query($sql)` that calls `$this->pdo->query($sql)` is reported once, at the inner call:
@@ -650,11 +956,29 @@ g.php:6:5: Untrusted data from `$_GET["n"]` reaches `echo` [php/reflected-xss]
       4. g.php:6  reaches `echo`
 ```
 
-**Fixpoint over the program.** `run` keeps a queue of units, one per function with a body, initially all of them. It analyzes a unit and compares the new summary with the old one. Traces are not compared, because they explain a flow and do not change it. If the summary changed, every unit that used it (its dependents, recorded when a summary is applied) goes back in the queue. The same happens to the files and closures that a unit hands taint to, when their captured state grows, and to the readers of the global store when it grows. Summaries only grow, so the process ends. As a defence, a unit is analyzed at most 12 times; a unit that is still queued after that keeps its last results and is counted in `Stats.NotSettled`.
+**Fixpoint over the program.** `run` keeps a queue of units, one per function with a body, initially all of them. It analyzes a unit and compares the new summary with the old one. Traces are not compared, because they explain a flow and do not change it. If the summary changed, every unit that used it (its dependents, recorded when a summary is applied) goes back in the queue. The same happens to the files and closures that a unit hands taint to, when their captured state grows, and to the readers of the global store when it grows. Summaries only grow, so the process ends. As a defence, a unit is analyzed at most 48 times; a unit that is still queued after that keeps its last results and is counted in `Stats.NotSettled`.
 
 Recursion and mutual recursion need no special case: the first analysis of a callee sees an empty summary, and the caller is analyzed again when it grows. Order is deterministic: units are in file and function order, and sets of units are sorted by id.
 
-**Closures.** A closure is analyzed once, from what it captures at the point that creates it (its `use` variables and `$this`). Only real taint is passed on: a closure runs for several callers, so taint that depends on the inputs of the creating function is left out. The parameters of a closure are clean. A call `$f($x)` is a dynamic call, so the closure's summary is not used; a closure is only analyzed for sinks that its captured data reaches, and for sources inside it.
+**Closures.** A closure is analyzed once, from what it captures at the point that creates it (its `use` variables and `$this`), and its parameters carry labels, so it has a summary like a function. Only real taint is passed on from the creating function: a closure runs for several callers, so taint that depends on the inputs of the creating function is left out.
+
+A call `$f($x)` uses the summary of the closure when the callee is certain: `$f` is the temporary that created the closure, or a variable of the same function that is assigned that closure and nothing else, and is not a parameter. Sinks inside the closure are then reported for the argument, and sanitizers inside it are honoured. Any other dynamic call is unknown code.
+
+```php
+<?php
+$show = function ($m) { echo $m; };
+$show($_GET['a']);
+$clean = fn($v) => htmlspecialchars($v);
+echo $clean($_GET['b']);
+```
+
+```text
+c.php:2:25: Untrusted data from `$_GET["a"]` reaches `echo` [php/reflected-xss]
+    $show = function ($m) { echo $m; };
+      1. c.php:3  user input enters through `$_GET["a"]`
+      2. c.php:3  passed to `$show()`
+      3. c.php:2  reaches `echo`
+```
 
 ### Includes and globals
 
@@ -668,7 +992,9 @@ An included file runs in the scope of the `include` statement, so the top-level 
 | `__DIR__ . '/lib/db.php'`, `ROOT . 'lib/db.php'` | Every file whose path is `lib/db.php` or ends with `/lib/db.php`. |
 | `ROOT . 'pages/' . $name` | The files directly inside a directory `pages`. |
 | `'pages/' . $page . '.php'` | The `.php` files directly inside a directory `pages`. |
-| `$dir . $page . '.php'`, `include $page` | None. The constant text fixes no directory, so the pattern would match every file. The include is not followed. |
+| `$base . 'db.php'` | Every file named `db.php`, in any directory. Once the unknown start is dropped, the path is one literal. |
+| `$dir . 'x' . $page . '.php'`, `include $page` | None. The constant text fixes no directory, so the pattern would match every file. The include is not followed. |
+| `$dir . $page . '.php'` | In effect none. Only a file named `.php` matches. |
 
 An include is followed to at most 16 files; a pattern that matches more is not followed at all. The including file itself is never a target.
 
@@ -708,8 +1034,9 @@ A trace is a chain of steps, from the source to the sink. A step is added when:
 
 | Event | Step text |
 | --- | --- |
-| A source variable is read | `user input enters through` the expression |
+| A source variable is read, or a property of a request object | `user input enters through` the expression |
 | A source call returns | `user input is returned by` the call |
+| A parameter of a controller action is read | `request data enters through the parameter` the name |
 | A value is assigned to a variable or a static property | `assigned to` the place |
 | A flow of the model moves it | `passes through` the call |
 | A flow stores it in the receiver | `stored in the object by` the call |
@@ -745,18 +1072,19 @@ callee.php:4:3: Untrusted data from `$_POST["m"]` reaches `echo` [php/reflected-
 
 ### What the analysis does not do
 
-* **No path sensitivity.** A condition does not change the state. A guard such as `is_numeric($id)` followed by `exit` does not clear the taint.
+* **Path sensitivity is limited to validation checks.** A condition changes the state only when it is one of the shapes that [Validation guards](#validation-guards) lists. Any other test of a value, including a check that the program wraps in its own function, does not change the state.
 * **No quoting context.** A sanitizer removes its kinds wherever the value is used. A value escaped for a quoted SQL string and then used without quotes is considered safe.
 * **`+` on arrays is clean.** Binary operators give clean data, although `+` joins arrays.
 * **No aliasing.** `$b =& $a` is a copy at that point. A later write through one name is not seen through the other. Assigning an object copies its cell.
 * **Fields one level deep.** `$a['x']['y']` and `$a['x']['z']` are one field. Fields written inside a method are summarized as the object as a whole.
-* **Callbacks.** The parameters of a closure are clean. A closure passed to `array_map` or `usort` is not given the taint of the array. Data a closure captures that depends on the parameters of the creating function is dropped.
+* **Callbacks.** A closure passed to `array_map` or `usort`, or stored in an array or a property, is not called by the analysis: only a variable that holds one closure is followed. Data a closure captures that depends on the parameters of the creating function is dropped.
 * **Output through parameters.** A callee does not write back to its arguments. Only the receiver is updated. Taint that a function stores in an object it receives as a parameter, or in a by-reference parameter, is lost to the caller.
 * **Functions do not write globals.** `global $x; $x = ...` in a function does not reach the store. Static properties are tracked inside one function and through includes, not between functions.
 * **Exceptions carry no taint.** The variable of a `catch` is clean.
 * **No second-order flows.** Data from a database, a session or a file is not a source, unless the model names the call that reads it.
 * **Dynamic includes with no constant part are not followed**, and neither is a path that ends in constant text that matches no file.
-* **Dynamic calls are unknown code.** `$f($x)` and `$obj->$m()` give the join of the arguments and do not use summaries or sinks.
+* **Views are found by constant names only.** `view('pages.' . $page)` hands nothing to any template ([Laravel and Blade](#laravel-and-blade)).
+* **Other dynamic calls are unknown code.** `$obj->$m()`, and `$f($x)` where `$f` may hold several values, give the join of the arguments and do not use summaries or sinks.
 * **Summaries do not depend on the caller.** A function has one summary for all of its callers, parametric in its inputs. Values are not tracked, so a call that passes a constant is the same as any other for what the function does. The receiver is one value: if one field of an object is tainted, a method that returns something from `$this` returns taint. A method guessed from its name may be the wrong one.
 * **Bounds.** Each one makes the analysis lose precision and not stop.
 
@@ -765,7 +1093,7 @@ callee.php:4:3: Untrusted data from `$_POST["m"]` reaches `echo` [php/reflected-
 | Origins per fact and label | 8 | Taint of further origins joins the first item. It is reported under that origin. |
 | Fields per cell | 16 | Fields fold into the whole value. |
 | Visits per block in the solver | 1000 | The function is counted in `Stats.NotSolved`. The states so far are used. |
-| Runs per function | 12 | The last results are kept, and the function is counted in `Stats.NotSettled`. |
+| Runs per function | 48 | The last results are kept, and the function is counted in `Stats.NotSettled`. |
 | Sinks per input in a summary | 16 | The first 16 by file, line and column are kept. Callers do not see the others. |
 | Candidates per method name | 3 | The call is unknown code. |
 | Include targets | 16 | The include is not followed. |
@@ -773,3 +1101,401 @@ callee.php:4:3: Untrusted data from `$_POST["m"]` reaches `echo` [php/reflected-
 | Steps in a provenance chain | 40 | The chain stops growing. |
 | Steps in a summary trace | 24 | The middle is dropped. |
 | Taint kinds in a model | 32 | The model is rejected. |
+| Negations followed in a condition | 4 | The condition is not understood as a check. |
+| Template files per view call | 16 | The first 16 found are used. |
+
+## Laravel and Blade
+
+The rule file format of version 1 has no key for four things a Laravel application needs. They are model entries written in Go, in `internal/taint/model.go` (the types) and `internal/adapters/rules/laravel.go` (the Laravel values), next to the loader. The engine treats them like the entries that come from rule files, and knows nothing about Laravel.
+
+| Entry | What it says | Laravel values |
+| --- | --- | --- |
+| `Template` | A call renders a template file. The keys of its data array become variables of the template. | `view()`, `View::make()`, and `__blade_include()`, which the Blade translation writes for `@include` and `@extends`. |
+| `EntryPoint` | The framework calls the methods of the subclasses of a class, and fills their parameters from the request. | `Illuminate\Routing\Controller` and `App\Http\Controllers\Controller`. |
+| `ObjectSource` | The properties and elements of an object of this class hold request data. | `Illuminate\Http\Request` and `Illuminate\Foundation\Http\FormRequest`. |
+| `NoReturn` | A function that never returns, because it throws or ends the request. | `abort` and `dd`. |
+
+`NoReturn` is a list of function names. A block that calls one does not pass its state to its successors, so after `if (!is_numeric($c)) { abort(422); }` only the edge where the check passed reaches the code that follows. The solver asks for this through the optional `Stopper` interface. Exception handlers of the block still get the state. A function of the program with the same name is an ordinary call.
+
+The classes of the framework live in `vendor`, which a scan does not read. The model therefore names the classes an application extends, and the analysis cannot see that `FormRequest` is a kind of request.
+
+### Views
+
+A `Template` has the argument with the template name (`NameArg`), the argument with the data (`DataArg`, or none), the name of a method that adds data (`With`, `with` for Laravel), whether the template also sees the variables in scope at the call (`Scope`), the directories to look in and the extensions to try. Laravel looks in `resources/views`, for `.blade.php` and then `.php`. Dots in the name are directories: `profile.show` is `profile/show.blade.php`.
+
+When `render` in `transfer.go` handles such a call:
+
+1. The name must be a string literal. A name that contains `::` or `..` is not resolved. `templateFiles` looks for `resources/views/profile/show.blade.php` and `resources/views/profile/show.php`, and failing both, for any scanned file whose path ends in that name. The configured directory wins over a match anywhere else. At most 16 files are used.
+2. `variablesOf` turns the data into the variables of the template. A key written in the code (`['bio' => $x]`) becomes `$bio`, with the taint of that element. Taint that is not tied to a key goes into the wildcard entry, so any variable of the template may hold it. That is the case for `view('x', $request->all())`, for data that is a call result such as `array_merge(...)`, and for an array built with a computed key.
+3. `handData` adds those variables to what the template starts from. The template file is one unit of top-level code. It runs once for all the calls that render it, from the join of all the data they hand over. When that join grows, the template is analyzed again, as for an `include` ([Includes and globals](#includes-and-globals)). Only real taint is handed over, as for an include. A template that nobody renders is analyzed too, with no variables.
+4. The call returns a clean value, and remembers which template files the value stands for.
+
+`->with('key', $value)` and `->with([...])` add data to the templates of the call they are chained to, in the same expression. `compact('a', 'b')` is lowered to an array literal, so it behaves like one.
+
+```php
+return view('profile.list', ['count' => count($rows)])->with('term', $term);
+```
+
+The hand-over adds no step to a trace. A finding in a template shows where the data entered, in the controller, and then the `echo` in the template file.
+
+### Controller actions
+
+A public instance method of a class that extends a controller is an entry point. The class need not be in the program: `class ProfileController extends Controller` in the namespace `App\Http\Controllers` resolves to `App\Http\Controllers\Controller`, which the model names. A controller that extends a base class that the program does not declare and the model does not name is not an entry point. Constructors and the other methods whose name starts with `__` are not. The declared visibility is read from the method, so `private function g($x)` is a helper.
+
+Which parameters count as request data:
+
+| Parameter | Request data |
+| --- | --- |
+| No type, `string`, `array`, `mixed`, `iterable`, `?string`, or a union with one of those (`string\|int`) | Yes. One part that can hold text is enough. |
+| `int`, `float`, `bool`, also nullable, or a union of those (`int\|float`) | No. They cannot carry text. |
+| `object`, a class (`Request`, `User`, `?User`, `User\|null`, a form request) | No. A class-typed parameter is injected, or is a model bound from the route. |
+
+The first row is a route parameter, which the framework takes from the URL. The parameter gets a source of every kind of the model, with the step `request data enters through the parameter`, placed at the declaration. Only public instance methods count. A private, protected or static helper is not an action. A closure given to `Route::get()` is not a method, so its parameters are not.
+
+### Request objects
+
+An object whose class is `Illuminate\Http\Request`, a form request, or a subclass of either that the program declares, holds request data in its properties and elements: `$request->name`, `$request['body']`, `$request->query`, `$request->headers`. The class of the variable must be known: a parameter with that class, or a variable that is only assigned `new C`. `$this` inside the class itself is not a source, as `$this->name` is the object's own state.
+
+The methods of the request that return input are sources in `rules/laravel/laravel.yaml`: `input`, `get`, `query`, `post`, `all`, `only`, `except`, `string`, `str`, `json`, `cookie`, `header`, `route`, `segment`, `path`, `fullUrl`, `getContent`, `validated`, `validate` and `safe`. Validation checks the shape of data, not what it may carry, so `validated()` is a source. Some of the same names through the `Request` and `Input` facades, and the helpers `request()` and `old()`, are sources. `$request->user()`, `->ip()`, `->session()` and `->file()` are not.
+
+Facades are matched by the name the call resolves to, as `use` and the namespace say. `DB::select()` and `Illuminate\Support\Facades\DB::select()` match the same entry, and so does `Database::select()` after `use Illuminate\Support\Facades\DB as Database`. The facade classes are not looked up, so a facade reached another way is not known: `app('request')->query('x')` and `$this->request->query('x')`, with a property typed through constructor promotion, are missed. `->input()` is found on any receiver, because its entry has `unknown-receiver: match`.
+
+### Blade
+
+A file whose name ends in `.blade.php` is translated to the PHP it stands for before it is parsed (`bladeToPHP` in `internal/adapters/phpfrontend/blade.go`). The translation keeps lines: every construct of the template is replaced by text with the same number of line breaks, so a line of the translation is the line of the template. Other `.php` files under `resources/views` are plain PHP templates.
+
+| Template | Becomes |
+| --- | --- |
+| `{{ expr }}` | `<?php echo e(expr); ?>`. `e()` is a sanitizer for `html`. |
+| `{!! expr !!}` | `<?php echo expr; ?>`. |
+| `{{-- comment --}}` | Nothing. |
+| `@if`, `@elseif`, `@else`, `@endif` | `if`, `elseif`, `else`, `endif` in the alternative syntax. `@unless`, `@isset` and `@empty(expr)` are `if (!(...))`, `if (isset(...))` and `if (empty(...))`. |
+| `@foreach`, `@for`, `@while`, `@forelse` with `@empty` | The matching loop. A `forelse` gets an extra `if` for the empty case. |
+| `@switch`, `@case`, `@default`, `@break`, `@continue` | `switch` with its labels. |
+| `@auth`, `@guest`, `@can`, `@env`, `@error`, `@session` and the like | `if ($__cond)`. The condition is unknown, and its arguments are dropped. |
+| `@include`, `@includeIf`, `@includeFirst`, `@extends` | `echo __blade_include(args)->render()`. |
+| `@includeWhen`, `@includeUnless` | `if (cond) echo __blade_include(rest)->render()`. |
+| `@each('v', $items, 'item')` | `echo view('v', ['item' => $items])->render()`. |
+| `@component(args)` | `echo view(args)->render()`. |
+| `@php(code)` and `@php ... @endphp` | `<?php code; ?>`. |
+| `@json(x)`, `@js(x)` | `echo json_encode(x)`. It is not a sanitizer. |
+| `@lang`, `@choice`, `@section('k', v)`, `@yield('k', v)` | `echo e(...)`. |
+| `@unset(x)`, `@dd(x)`, `@dump(x)` | `unset(x)` and `dump(x)`. |
+| `@section`, `@yield('k')`, `@push`, `@slot`, `@class`, `@checked`, `@csrf`, `@props` and the other directives that print static text or mark a block | Nothing. Their arguments are dropped, and the content between a pair of them is translated where it stands. |
+| `<?php ... ?>` and `<?= ... ?>` in the template | Kept as they are. |
+| `@verbatim ... @endverbatim`, `@{{ x }}`, `@@name` | Text. |
+| Anything else that starts with `@`, a directive the table does not list, `<x-alert />`, `{{ }}` with no content or no closer | Text. |
+
+A word before the `@` (an e-mail address) stops it from being a directive. The translation of `{{ }}` and `{!! !!}` looks for the closer outside PHP strings, as Blade does.
+
+`@include` and `@extends` are written as calls to `__blade_include`, which is a `Template` with `Scope`. A template rendered this way sees the variables of the one that renders it, as in Blade, and also the data in the second argument. So a layout sees the variables of the view that extends it, and a partial included without data sees the variables of its parent.
+
+```blade
+{{-- a comment --}}
+<h1>{{ $title }}</h1>
+<div>{!! $body !!}</div>
+@if ($user)
+  <p>@{{ literal }} {{ $user->name }}</p>
+@else
+  <p>guest</p>
+@endif
+@foreach ($items as $item)
+  @include('partials.row', ['row' => $item])
+@endforeach
+@php($n = 1)
+@auth <b>in</b> @endauth
+@json($data)
+@unknown('x')
+```
+
+```console
+$ sink-php dump ir t.blade.php
+# 0 func {main}():
+b0:
+  t0 = call e($title)
+  echo(t0)
+  echo($body)
+  branch $user -> b1, b2
+b1:
+  t1 = call e($user->name)
+  echo(t1)
+  jump b2
+b2:
+  t2 = iter valid($items)
+  branch t2 -> b3, b4
+b3:
+  $item = iter value($items)
+  t3 = array("row" => $item)
+  t4 = call __blade_include("partials.row", t3)
+  t5 = call t4->render()
+  echo(t5)
+  jump b2
+b4:
+  $n = 1
+  jump b5
+b5:
+  t6 = call json_encode($data)
+  echo(t6)
+  return
+```
+
+The lines of a finding are the lines of the template. The columns are not: they are columns of the translated text, which is longer than the template line. `{{ $x }} {!! $x !!}` is reported at column 30, and the snippet is the original line.
+
+### A worked example
+
+`testdata/cases/laravel_app` is a small application. This is its controller, with the comments and the imports left out:
+
+```php
+class ProfileController extends Controller
+{
+    public function show(Request $request)
+    {
+        return view('profile.show', [
+            'bio' => $request->input('bio'),
+            'name' => $request->input('name'),
+            'visits' => 3,
+        ]);
+    }
+
+    public function search(Request $request, string $term)
+    {
+        $rows = DB::select("SELECT * FROM users WHERE name LIKE '%$term%'");
+        $sorted = User::where('active', 1)->orderByRaw($request->query('sort'))->get();
+        $exact = User::where('name', $request->input('name'))->first();
+        $bound = DB::select('SELECT * FROM users WHERE name = ?', [$term]);
+
+        return view('profile.list', ['count' => count($rows)])->with('term', $term);
+    }
+
+    public function destroy(int $id)
+    {
+        DB::statement("DELETE FROM users WHERE id = $id");
+
+        return redirect('/profiles');
+    }
+
+    public function rename(Request $request)
+    {
+        DB::update("UPDATE users SET name = '{$request->name}' WHERE id = 1");
+    }
+}
+```
+
+`profile/show.blade.php` prints `{!! $bio !!}` and includes `profile.badge` with `['label' => $name]` and `profile.footer` with no data. `profile/list.blade.php` prints `{!! $term !!}`.
+
+```console
+$ cd testdata/cases/laravel_app
+$ sink-php scan .
+app/Http/Controllers/ProfileController.php:26:17: Untrusted data from `$term` reaches `Illuminate\Support\Facades\DB::select()` [php/sql-injection]
+    $rows = DB::select("SELECT * FROM users WHERE name LIKE '%$term%'"); // expect: php/sql-injection
+      1. app/Http/Controllers/ProfileController.php:24  request data enters through the parameter `$term`
+      2. app/Http/Controllers/ProfileController.php:26  reaches `Illuminate\Support\Facades\DB::select()`
+app/Http/Controllers/ProfileController.php:27:19: Untrusted data from `->query()` reaches `->orderByRaw()` [php/sql-injection]
+    $sorted = User::where('active', 1)->orderByRaw($request->query('sort'))->get(); // expect: php/sql-injection
+      1. app/Http/Controllers/ProfileController.php:27  user input is returned by `->query()`
+      2. app/Http/Controllers/ProfileController.php:27  reaches `->orderByRaw()`
+app/Http/Controllers/ProfileController.php:45:9: Untrusted data from `$request->name` reaches `Illuminate\Support\Facades\DB::update()` [php/sql-injection]
+    DB::update("UPDATE users SET name = '{$request->name}' WHERE id = 1"); // expect: php/sql-injection
+      1. app/Http/Controllers/ProfileController.php:45  user input enters through `$request->name`
+      2. app/Http/Controllers/ProfileController.php:45  reaches `Illuminate\Support\Facades\DB::update()`
+resources/views/profile/badge.blade.php:2:48: Untrusted data from `->input()` reaches `echo` [php/reflected-xss]
+    <span class="{{ $style }}">{!! $label !!}</span> {{-- expect: php/reflected-xss --}}
+      1. app/Http/Controllers/ProfileController.php:18  user input is returned by `->input()`
+      2. resources/views/profile/badge.blade.php:2  reaches `echo`
+resources/views/profile/footer.blade.php:2:15: Untrusted data from `->input()` reaches `echo` [php/reflected-xss]
+    <footer>{!! $bio !!}</footer> {{-- expect: php/reflected-xss --}}
+      1. app/Http/Controllers/ProfileController.php:17  user input is returned by `->input()`
+      2. resources/views/profile/footer.blade.php:2  reaches `echo`
+resources/views/profile/list.blade.php:2:49: Untrusted data from `$term` reaches `echo` [php/reflected-xss]
+    <p>{{ $count }} results for {!! $term !!}</p> {{-- expect: php/reflected-xss --}}
+      1. app/Http/Controllers/ProfileController.php:24  request data enters through the parameter `$term`
+      2. resources/views/profile/list.blade.php:2  reaches `echo`
+resources/views/profile/show.blade.php:6:28: Untrusted data from `->input()` reaches `echo` [php/reflected-xss]
+    <div class="bio">{!! $bio !!}</div> {{-- expect: php/reflected-xss --}}
+      1. app/Http/Controllers/ProfileController.php:17  user input is returned by `->input()`
+      2. resources/views/profile/show.blade.php:6  reaches `echo`
+
+7 findings in 6 files
+```
+
+What the output shows:
+
+* `search` has request data in `$term`, a string parameter of a controller. `destroy` has `$id`, an `int`, and gets no finding.
+* `where('name', $request->input('name'))` and the bound `DB::select('...', [$term])` are clean: a value bound to a query is not SQL text.
+* `$request->name` is a source because `$request` is a `Request`.
+* `show` hands `bio`, `name` and `visits` to `profile.show`. In the view `{!! $bio !!}` is reported and `{{ $name }}` is not, because `e()` removes `html`. `{!! $visits !!}` is a constant.
+* `profile.badge` is included with `['label' => $name]`. `{!! $label !!}` is reported, and `{!! $style !!}` is not: `$style` is the constant `'gold'`.
+* `profile.footer` is included without data, and still prints `$bio`. A template included from another sees its variables.
+* `list.blade.php` gets `term` from `->with('term', $term)`, and `$count` from the array. `{!! $term !!}` is reported.
+* The layout, `layouts/app.blade.php`, has no finding.
+* The view findings have no step for the hand-over: step 1 is where the data entered, in the controller.
+
+### Limits
+
+* **Components are text.** `<x-alert :msg="$x" />`, class-based components and `@livewire` are not followed. `@component` and `@slot` are: the component is rendered as a view and slot content is translated in place, but `$slot` is not a variable.
+* **View composers and shared data are not followed.** `View::composer()` and `View::share()` give the template nothing.
+* **`with()` needs the chain.** `$v = view('x'); $v->with('k', $t);` does not reach the template. Only a `with` on the value of a view call in the same expression does.
+* **Names must be constants.** `view('pages.' . $page, ...)` and `@includeFirst(['a', 'b'])` hand nothing to any template.
+* **Route closures are not controllers.** The parameters of `Route::get('/u/{name}', function ($name) {...})` are clean. Only `Request` parameters give request data there.
+* **Binding is read from types only.** A parameter with a class type is clean, as route model binding makes it a model. An untyped parameter is request data, also when the route binds it.
+* **Facades and the container are matched by name.** See [Request objects](#request-objects).
+* **Conditions of directives are unknown.** `@auth`, `@can` and `@env` open an `if` on an unknown value, so both branches are analyzed. Their arguments are not read.
+* **Custom directives are text.** A directive registered with `Blade::directive()` is not known to the translation.
+* **No quoting context.** `{{ }}` escapes for HTML text. A value in an attribute that holds a URL or a script is still dangerous, and is considered safe.
+* **Section content is analyzed where it is written.** `@yield` prints nothing, so the content of a section is not followed from the layout into the child. It is analyzed in the child view as it stands.
+* **Columns of a Blade finding** are in the translated text, see above.
+
+## From findings to reports
+
+The taint analysis returns findings with a location, a message and a trace. The scan then reads the source lines of the files that have findings, drops the ones the source silences, gives each a fingerprint, drops the ones a baseline already has, and writes the rest as text or SARIF. The code is `finish` and `silenced` in `internal/app/scan.go`, the SARIF writer is `internal/adapters/report/sarif.go`, and the exit codes are in `cmd/sink-php/cli.go`.
+
+### Suppression comments
+
+The marker `sink-php:ignore` silences a finding when it appears on the line where the finding starts, which is the line of the sink, or on the line above it.
+
+```php
+<?php
+$id = $_GET['id'];
+mysqli_query($db, "SELECT $id");
+// sink-php:ignore php/sql-injection -- id is checked upstream
+mysqli_query($db, "SELECT $id");
+echo $id; // sink-php:ignore php/sql-injection
+$n = 1;
+mysqli_query($db, "SELECT $id"); // sink-php:ignore the id is checked upstream
+$n = 2; // sink-php:ignore
+mysqli_query($db, "SELECT $id");
+```
+
+```console
+$ sink-php scan --stats a.php
+a.php:3:1: Untrusted data from `$_GET["id"]` reaches `mysqli_query()` [php/sql-injection]
+    mysqli_query($db, "SELECT $id");
+      1. a.php:2  user input enters through `$_GET["id"]`
+      2. a.php:3  reaches `mysqli_query()`
+a.php:6:1: Untrusted data from `$_GET["id"]` reaches `echo` [php/reflected-xss]
+    echo $id; // sink-php:ignore php/sql-injection
+      1. a.php:2  user input enters through `$_GET["id"]`
+      2. a.php:6  reaches `echo`
+a.php:10:1: Untrusted data from `$_GET["id"]` reaches `mysqli_query()` [php/sql-injection]
+    mysqli_query($db, "SELECT $id");
+      1. a.php:2  user input enters through `$_GET["id"]`
+      2. a.php:10  reaches `mysqli_query()`
+
+3 findings in 1 file
+...
+findings suppressed:      2
+```
+
+Line 5 is silenced by the comment alone on the line above. Line 6 is reported: its marker names another rule. Line 8 is silenced: `the id is checked upstream` has no rule id, so it is a reason and the marker covers every rule. Line 10 is reported: the marker at the end of line 9 belongs to line 9.
+
+The rules of the marker:
+
+* The words after the marker that contain a `/` are rule ids, separated by spaces, commas or tabs. Any other word is part of the reason. With no ids, the marker silences every rule on its line. With ids, it silences those rules only, compared exactly. `// sink-php:ignore the id is checked upstream` has no id, and silences every rule.
+* The list ends at `--`, at `*/` or at `?>`. Text after `--` is a reason and is not read either.
+* The tool looks for the text, not for a comment. A marker in a string literal also counts.
+* Only the first marker on a line is read.
+* The marker on the line above counts only when that line holds nothing but the comment. The comment may open with `//`, `#`, `/*`, `*`, `<!--`, `{{--`, or the same after `<?php`, and nothing but its end may follow the marker. A marker at the end of a statement covers that statement only.
+* For a statement on several lines, the marker goes on the first line, where the call starts. A marker on a later line, or on the line of the source, does not count.
+* A silenced finding is not reported and is counted in `findings suppressed` of `--stats`.
+
+### Fingerprints
+
+Every finding gets a fingerprint, so that a later scan can recognize it after the code around it moved. It is the SHA-256 of these parts, joined with a NUL byte, cut to its first 12 bytes and written in hexadecimal (24 characters):
+
+1. The rule id.
+2. The path of the file with the sink.
+3. The line of the sink, with all white space removed.
+4. The path of the file of the first trace step, which is where the data entered.
+5. The line of that step, with all white space removed.
+
+There are no line numbers in it. Adding lines above a finding, or reformatting the code, does not change it. Changing the text of the sink line or of the source line does, and so does renaming a file. The steps between the source and the sink are not in it, so a change in the middle of a flow keeps the fingerprint. White space is removed everywhere, including inside strings, so `"a b"` and `"ab"` are the same text.
+
+Several findings can have the same text: two identical queries in a file give the same hash. They are numbered in report order, which is the order in the file, and the second gets the suffix `-2`, the third `-3`. The numbering is made before suppression and the baseline are applied, so silencing one of several identical findings does not rename the others. Findings that a marker silences and findings that the baseline has are counted as well, before they are dropped.
+
+```php
+<?php
+$id = $_GET['id'];
+mysqli_query($db, "SELECT $id");
+mysqli_query($db, "SELECT $id");
+echo $id;
+```
+
+```console
+$ sink-php scan --format sarif -o base.sarif .
+$ grep -h -A1 partialFingerprints base.sarif
+          "partialFingerprints": {
+            "sinkPhpFlow/v1": "fe98303c023eafdf123ed776"
+--
+          "partialFingerprints": {
+            "sinkPhpFlow/v1": "fe98303c023eafdf123ed776-2"
+--
+          "partialFingerprints": {
+            "sinkPhpFlow/v1": "fa6cb8697f08e963de60163a"
+```
+
+### Baselines
+
+`--baseline report.sarif` reads the fingerprints of an earlier SARIF report, from `partialFingerprints` under the key `sinkPhpFlow/v1`. A finding whose fingerprint is in the set is not reported. It is counted in `findings in baseline` of `--stats`. The exit code depends on the findings that are left. The suffix `v1` in the key is the version of the computation above: a report with another key gives an empty set.
+
+The same file after a reformat and a new comment, with one new finding added at the end:
+
+```php
+<?php
+
+// a new comment
+$id   =   $_GET['id'];
+
+mysqli_query( $db,"SELECT $id" );
+mysqli_query($db, "SELECT $id");
+echo $id;
+system($_GET["c"]);
+```
+
+```console
+$ sink-php scan --baseline ../base.sarif --stats .
+b.php:9:1: Untrusted data from `$_GET["c"]` reaches `system()` [php/command-injection]
+    system($_GET["c"]);
+      1. b.php:9  user input enters through `$_GET["c"]`
+      2. b.php:9  reaches `system()`
+
+1 finding in 1 file
+...
+findings in baseline:     3
+```
+
+The baseline hides what is known. It does not change the analysis: a flow that the baseline has and that no longer exists simply does not appear, and a flow that changed its source or sink line is new.
+
+### SARIF
+
+`--format sarif` writes SARIF 2.1.0. The run lists every rule of the model, with its CWE tag, precision and security severity. Each result has the rule id and level, the message, the location of the sink, and:
+
+* **`codeFlows`.** One code flow with one thread flow. Its locations are the steps of the trace, in order, each with the step text as its message. The first is the source and the last is the sink. PHP requests do not share the data the analysis follows, so there is one thread. A tool that shows code flows, such as GitHub Code Scanning, draws the path of the data.
+* **`partialFingerprints`.** The fingerprint under `sinkPhpFlow/v1`. Code Scanning uses it to recognize a result across commits.
+
+Positions count Unicode code points (`columnKind` is `unicodeCodePoints`). Paths are relative URIs. A result without a source line, for a file that cannot be read again, has no fingerprint.
+
+```console
+$ sink-php scan --format sarif x.php | grep -A2 partialFingerprints
+    "partialFingerprints": {
+      "sinkPhpFlow/v1": "165f63e86d9a1652f384be60"
+    }
+```
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The scan finished and no finding reaches the `--fail-on` threshold, after suppression and the baseline. |
+| 1 | The scan finished and a finding reaches the threshold. |
+| 2 | Wrong usage, or the scan could not be completed: an unknown `--format` or `--fail-on`, `--workers` below 1, a rule directory that does not load, a baseline that is missing or is not SARIF, a path that does not exist. |
+
+`--fail-on any|low|medium|high|critical|none` sets the threshold. The default is `any`: every finding fails the scan. The other values compare the `security-severity` of the rule of a finding with a band: `low` from 0.1, `medium` from 4.0, `high` from 7.0, `critical` from 9.0. A rule without a score counts only for `any`. `none` never fails. Every finding is reported whatever the threshold; only the exit code changes. `php/reflected-xss` has severity 6.1 and `php/sql-injection` 8.8:
+
+```console
+$ sink-php scan --fail-on high xss.php > /dev/null; echo $?
+0
+$ sink-php scan --fail-on any xss.php > /dev/null; echo $?
+1
+```
+
+A file that cannot be read or parsed does not make the scan fail. It is listed under `skipped` in `--stats`, and the others are analyzed.
