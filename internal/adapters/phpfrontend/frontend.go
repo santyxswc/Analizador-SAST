@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	ts "github.com/tree-sitter/go-tree-sitter"
@@ -104,6 +105,12 @@ func (w *worker) Close() {
 // parts it could not understand are counted. An error is returned only when
 // the file could not be parsed within the time budget or ctx was cancelled.
 func (w *worker) Analyze(ctx context.Context, path string, src []byte) (app.FileResult, error) {
+	// A Blade template is analyzed as the PHP template it stands for. The
+	// translation keeps every line on its line, so positions still point
+	// into the file as written.
+	if strings.HasSuffix(path, ".blade.php") {
+		src = bladeToPHP(src)
+	}
 	deadline := time.Now().Add(w.frontend.parseBudget)
 	overBudget := false
 	options := &ts.ParseOptions{
