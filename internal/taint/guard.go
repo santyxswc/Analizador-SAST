@@ -113,7 +113,7 @@ func (a *analysis) findGuards() {
 		if def < 0 {
 			continue
 		}
-		for _, r := range a.refinements(&blk.Instrs[def], holds) {
+		for _, r := range a.refinements(blk, def, holds) {
 			if a.refine == nil {
 				a.refine = map[int][]refinement{}
 			}
@@ -159,9 +159,53 @@ func checkable(v ir.Value) (ir.Place, bool) {
 	return p, true
 }
 
-// refinements returns what the outcome of a condition says. holds is false
-// when the condition was negated on the way to the branch.
-func (a *analysis) refinements(in *ir.Instr, holds bool) []refinement {
+// caseFolds are the functions that change only the case of the letters of
+// their first argument. A check on their result is a check on the argument:
+// strtolower($ext) == 'jpg' says what $ext is, up to case.
+var caseFolds = map[string]bool{
+	"strtolower": true, "strtoupper": true, "mb_strtolower": true, "mb_strtoupper": true,
+	"lcfirst": true, "ucfirst": true,
+}
+
+// checked returns the place a condition is about when it tests v: v itself,
+// or the argument of the case-folding call that produced v earlier in the
+// block, before the instruction at index end.
+func checked(blk *ir.Block, end int, v ir.Value) (ir.Place, bool) {
+	if p, ok := checkable(v); ok {
+		return p, true
+	}
+	p, ok := v.(ir.Place)
+	if !ok || !p.IsTemp() {
+		return p, false
+	}
+	def := definition(blk, p.ID, end)
+	if def < 0 {
+		return p, false
+	}
+	in := &blk.Instrs[def]
+	if in.Op != ir.OpCall || in.Call.Kind != ir.CallFunction || in.Call.Partial || len(in.Args) == 0 || !caseFolds[normName(in.Call.Name)] {
+		return p, false
+	}
+	// The argument must not have been assigned between the call and the
+	// check; within one block and for a temporary result, it was not
+	// unless an instruction in between writes it.
+	arg, ok := checkable(in.Args[0])
+	if !ok {
+		return arg, false
+	}
+	for i := def + 1; i < end; i++ {
+		if dst := blk.Instrs[i].Dst; dst != nil && dst.Root == arg.Root && dst.Name == arg.Name {
+			return arg, false
+		}
+	}
+	return arg, true
+}
+
+// refinements returns what the outcome of the condition computed by the
+// instruction at index def says. holds is false when the condition was
+// negated on the way to the branch.
+func (a *analysis) refinements(blk *ir.Block, def int, holds bool) []refinement {
+	in := &blk.Instrs[def]
 	switch in.Op {
 	case ir.OpBinary:
 		// A value equal to a constant of the program is that constant.
@@ -175,7 +219,7 @@ func (a *analysis) refinements(in *ir.Instr, holds bool) []refinement {
 		strict := in.Name == "===" || in.Name == "!=="
 		for i, v := range in.Args {
 			c, isConst := in.Args[1-i].(ir.Const)
-			p, ok := checkable(v)
+			p, ok := checked(blk, def, v)
 			if !ok || !isConst || !pins(c, strict) {
 				continue
 			}
@@ -192,7 +236,7 @@ func (a *analysis) refinements(in *ir.Instr, holds bool) []refinement {
 			if g.Arg >= len(in.Args) {
 				continue
 			}
-			p, ok := checkable(in.Args[g.Arg])
+			p, ok := checked(blk, def, in.Args[g.Arg])
 			if !ok {
 				continue
 			}

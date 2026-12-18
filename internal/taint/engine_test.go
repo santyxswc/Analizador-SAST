@@ -222,6 +222,8 @@ func TestValidationGuards(t *testing.T) {
 		{"equal to a constant", "$p = $_GET['p'];\nif ($p !== 'a.php' && $p != 'b.php') {\n  exit;\n}\ninclude $p;", nil},
 		{"loosely equal to a number", "$p = $_GET['p'];\nif ($p == 1) {\n  echo $p;\n}\nif ($p === 1) {\n  echo $p;\n}", []string{at(4, xss)}},
 		{"switch cases", "$x = $_GET['x'];\nswitch ($x) {\n  case 'a':\n  case 'b':\n    echo $x;\n    break;\n  default:\n    echo $x;\n}", []string{at(9, xss)}},
+		{"check on a case-folded copy", "$ext = $_GET['e'];\nif (strtolower($ext) == 'jpg' || strtoupper($ext) === 'PNG') {\n  echo $ext;\n}\nif (in_array(strtolower($ext), ['gif', 'bmp'])) {\n  echo $ext;\n}\nif (md5($ext) == 'abc') {\n  echo $ext;\n}",
+			[]string{at(10, xss)}},
 		{"anchored pattern", "$x = $_GET['x'];\nif (preg_match('/^[a-z0-9_-]+$/i', $x)) {\n  echo $x;\n}\nif (preg_match('/^\\d+\\.\\d+$/', $x)) {\n  echo $x;\n}", nil},
 		{"pattern that is not anchored", "$x = $_GET['x'];\nif (preg_match('/[a-z]+/', $x)) {\n  echo $x;\n}\nif (preg_match('/^.*$/', $x)) {\n  echo $x;\n}",
 			[]string{at(4, xss), at(7, xss)}},
