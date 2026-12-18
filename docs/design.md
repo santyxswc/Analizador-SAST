@@ -1,6 +1,6 @@
 # Design
 
-This document describes the intermediate representation (IR) the analysis runs on and how the PHP frontend lowers a syntax tree into it. The reasons behind the IR are in the architecture decision records under [`docs/adr`](adr/), in particular [ADR 0002](adr/0002-intermediate-representation.md).
+This document describes the intermediate representation (IR) the analysis runs on, how the PHP frontend lowers a syntax tree into it, and the taint analysis that runs on the IR. The reasons behind the IR are in the architecture decision records under [`docs/adr`](adr/), in particular [ADR 0002](adr/0002-intermediate-representation.md).
 
 Source references: the IR is in `internal/ir`, the lowering is in `internal/adapters/phpfrontend` (`lower.go`, `lower_stmt.go`, `lower_expr.go`). The golden files in `testdata/ir` pair PHP input with the printed IR.
 
@@ -405,3 +405,371 @@ b2:
 ```
 
 The golden files that the test suite compares against are in `testdata/ir`, one pair of `.php` and `.ir` files per area: control flow, exceptions, expressions, calls, functions, places and templates.
+
+## Taint analysis
+
+The taint analysis is a forward dataflow analysis over the IR. It analyzes every function of the scanned files, writes a summary of what each function does with its inputs, and uses the summaries at call sites, so taint is followed across functions, methods, closures and `include` statements. Which APIs are sources, sinks, sanitizers and propagators comes from a model loaded from rule files ([ADR 0003](adr/0003-rule-format.md)); the engine knows nothing about PHP names. A finding is one source reaching one sink of a kind that the data is still tainted for.
+
+Source references: the solver is `internal/dataflow/solve.go`. The analysis is in `internal/taint`: `model.go` (the model), `fact.go` (abstract values), `transfer.go` (one function), `engine.go` (summaries and the fixpoint), `program.go` (the index of the program) and `include.go` (includes and globals). `engine_test.go` states the guaranteed behaviour as PHP snippets with the findings they must produce.
+
+### The dataflow solver
+
+`dataflow.Solve` is generic in the state it propagates. An `Analysis[F]` provides `Entry` (the state on entry to the function), `Join` (merge an incoming state into the one a block has, and say whether it changed) and `Transfer` (the state after a block, given the state before).
+
+Blocks are numbered in reverse postorder. The worklist is a heap that yields the lowest block id first, so predecessors are visited before successors except around loops. A block is analyzed again only when the join into it changed its state. The result is the state on entry to every block and, for each block, whether any path reaches it. Unreachable blocks keep the zero state and are not reported on.
+
+States are values. The solver gives the same state to several blocks, so `Join` and `Transfer` return new states and never change their inputs. An exceptional edge carries the state after the block, like a normal edge. This matches the IR, where every block of a `try` body lists its handlers ([Exceptional edges](#exceptional-edges)).
+
+Termination needs a join that is monotone over a lattice of finite height. As a defence the solver stops after 1000 visits per block of the function and returns an error. The taint analysis counts such functions in `Stats.NotSolved` and uses the states reached so far.
+
+### Abstract values
+
+**Kinds.** `Kinds` is a bitset with one bit per taint kind of the model, at most 32. A set of kinds says what a value is still tainted for. Sanitizers remove bits.
+
+**Items and facts.** An `item` is taint from one origin: a label, an origin, a set of kinds and a provenance chain. A `fact` is the taint of one value, a small set of items with at most one item per label and origin. A nil fact is clean. Facts are immutable.
+
+| Label | Meaning |
+| --- | --- |
+| `labelSource` | Real taint: data read from a source of the model. |
+| `labelThis` | `$this` on entry to the function being analyzed. |
+| `labelParam + i` | Parameter `i` on entry. |
+
+The last two are symbolic. They stand for "whatever the caller passes" and exist to build the summary of the function ([Calls and summaries](#calls-and-summaries)). Only `labelSource` items become findings.
+
+**Origins.** An origin is the file and span of the instruction that read the source, plus, inside an included file, the code that included it ([Includes and globals](#includes-and-globals)). Real taint from two origins stays in two items, so a sink that two sources reach is reported once for each. Two sources read by the same instruction share an origin and are one item: `echo $_GET['a'], $_GET['b']` gives one finding, which names the first.
+
+A fact tells at most 8 origins apart per label. Taint from a further origin is added to the kinds of the first item with that label. It is still tracked, but it is reported under the first origin.
+
+Joining two facts unites the kinds of items with the same label and origin and keeps the provenance of the item that was there first.
+
+**Cells and fields.** A `cell` is the taint of one variable: a `whole` fact for the value as a whole, and a list of fields written one by one. The analysis is field sensitive one level deep.
+
+| Accessor | Treated as |
+| --- | --- |
+| `$o->name` | field `->name` |
+| `Class::$name` | field `::name` |
+| `$a['key']`, `$a[3]` with a constant key | field `[key`, `[3` |
+| `$a[$k]`, `$a[]`, `$o->$p` | no field: the whole value |
+| `$a['x']['y']` and deeper | the first field, `[x`: the deeper path adds to it |
+
+Reading a field returns the whole fact joined with the fact of that field, so taint written to the array as a whole is seen through every key. Reading with a computed key returns everything reachable from the variable. Writing to a field replaces it, unless the path is deeper than one level, in which case it adds. Writing to the whole variable replaces the cell. Writing through a computed key or an append adds to the whole fact.
+
+A cell tracks at most 16 fields. A field written past that bound is joined into the whole fact. When a join would exceed the bound, all fields fold into the whole fact. A field that the whole fact already covers is not kept, which also keeps this fold from undoing itself on the next join.
+
+**State.** A `state` maps a variable to its cell. Only tainted variables have an entry. Keys are `$name` for variables, `t<N>` and `m<N>` for temporaries and merge locals, `c:class::name` for static properties, and `*` for the wildcard entry ([Transfer functions](#transfer-functions)).
+
+**Finite height.** Within one function the keys of a state come from the program text, a cell has at most 16 fields, a fact has at most 8 origins per label, and a kind set has at most 32 bits. Joining only adds to these. The lattice is therefore finite and the solver reaches a fixpoint.
+
+### Transfer functions
+
+`transfer.go` applies one instruction at a time. A place that is a temporary does not get a trace step; a variable or a static property does.
+
+| Instruction | Effect on taint |
+| --- | --- |
+| `assign`, `assign-ref` | Copy. Between two whole variables or temporaries the cell is copied with its fields. Any other form assigns the flat taint of the value read. `assign-ref` is a copy too: the alias is not tracked. |
+| `concat`, `opaque` | The join of the taint of all operands. |
+| binary | Clean. This covers arithmetic, comparison, bitwise, `<=>` and `instanceof`. It also covers `+` on arrays, which joins their elements in PHP. That is a known miss. |
+| unary | Clean, except the error suppression `@`, which keeps the taint of its operand. |
+| cast | `(string)`, `(binary)`, `(array)` and `(object)` keep the taint. `(int)`, `(float)`, `(bool)` and the others give clean data. |
+| array literal | Elements with a constant key become fields. Positional elements are numbered `0, 1, ...`. After an explicit integer key, a spread (`...$x`), or a computed key, positional elements and spread elements go into the whole fact. The taint of a computed key also goes into the whole fact. |
+| call | See [Sources, sinks and flows](#sources-sinks-and-flows) and [Calls and summaries](#calls-and-summaries). `f(...)` is a closure creation and gives clean data. |
+| `echo`, `print`, `exit`, `eval`, `shell_exec` | Sinks of the model. The result is clean. |
+| `isset`, `empty` | Clean. |
+| `unset` | Removes the cell of a variable, or the field of `$a['x']` and `$o->x`. A deeper path is ignored. |
+| `clone` | The flat taint of the operand. |
+| `include` | The path is checked as a sink of the `include` construct, then the included files are followed ([Includes and globals](#includes-and-globals)). The result is clean. |
+| `global $x` | The variable gets what the global store holds for it, replacing what was there ([Includes and globals](#includes-and-globals)). |
+| `static $x = a` | The taint of `a`. |
+| closure | Records what the closure captures. The result is clean ([Calls and summaries](#calls-and-summaries)). |
+| `iter` | `valid` is clean. `key` is the taint of the keys: for a variable that holds an array the program built, the whole fact only, so the keys are clean unless the whole array is tainted; for a source such as `$_GET`, or an access with a path, all the taint. Any other step is the taint of the iterated value. |
+| `yield` | The yielded value is recorded in the summary as returned. The key is ignored. The value sent in is clean. |
+| `catch` | The exception variable is clean. Exceptions do not carry taint. |
+| `var-read` (`$$n`) | The join of the taint of every variable in scope, and of the wildcard entry. The name is unknown, so it may be any of them. |
+| `var-write` (`$$n = v`, `extract($a)`) | The taint of the value is added to the wildcard entry `*`. |
+
+The wildcard entry is never cleared, and every read of a named variable includes it. After `extract($_GET)` or `$$name = ...`, a read of any variable is tainted, including one that was assigned a constant afterwards. The trace then shows the `extract()` step:
+
+```php
+<?php
+extract($_GET);
+$title = 'safe';
+echo $title;
+```
+
+```text
+a.php:4:1: Untrusted data from `$_GET` reaches `echo` [php/reflected-xss]
+    echo $title;
+      1. a.php:2  user input enters through `$_GET`
+      2. a.php:4  reaches `echo`
+```
+
+Fields and keys behave as follows:
+
+```php
+<?php
+$row = ['id' => 7, 'name' => $_GET['n']];
+echo $row['id'];
+echo $row['name'];
+echo $row[$k];
+$a = ['safe', $_GET['q']];
+echo $a[0];
+echo $a[1];
+```
+
+```text
+ex.php:4:1: Untrusted data from `$_GET["n"]` reaches `echo` [php/reflected-xss]
+    echo $row['name'];
+      1. ex.php:2  user input enters through `$_GET["n"]`
+      2. ex.php:2  assigned to `$row`
+      3. ex.php:4  reaches `echo`
+ex.php:5:1: Untrusted data from `$_GET["n"]` reaches `echo` [php/reflected-xss]
+    echo $row[$k];
+      1. ex.php:2  user input enters through `$_GET["n"]`
+      2. ex.php:2  assigned to `$row`
+      3. ex.php:5  reaches `echo`
+ex.php:8:1: Untrusted data from `$_GET["q"]` reaches `echo` [php/reflected-xss]
+    echo $a[1];
+      1. ex.php:6  user input enters through `$_GET["q"]`
+      2. ex.php:6  assigned to `$a`
+      3. ex.php:8  reaches `echo`
+```
+
+`$row['id']` and `$a[0]` are clean. `$row[$k]` is read with a computed key, so it sees every field.
+
+### Sources, sinks and flows
+
+The model has four kinds of entries. A matcher selects the calls an entry applies to: a function by name, a method by class and name, or a construct. Names compare in lower case without a leading backslash.
+
+**Sources by variable.** A read of a variable named by a source, such as `$_GET`, `$_GET['id']` or `$_GET['a']['b']`, is always tainted for the kinds of the source. The state is not consulted. A write to such a variable is ignored. The first trace step is `user input enters through` followed by the expression.
+
+**Sources by call.** The return value of a matched call is tainted. The step is `user input is returned by`.
+
+**Sinks.** A sink says which argument position of a matched call must not receive data tainted for one kind. The position is an index or all arguments. A position is matched against the arguments of the call as follows.
+
+* A positional argument at the index.
+* A named argument whose name equals the `param` of the sink, compared without regard to case.
+* An unpacked argument `...$x` that comes at or before the index, because it may fill that position.
+
+Constructs are sinks the same way. For `include` the path is the checked argument.
+
+**Flows.** A flow moves taint from a position (an argument, all arguments or the receiver) to the return value or to the receiver, removing some kinds on the way. A sanitizer is a flow that removes kinds. A propagator removes none. A flow to the receiver is a weak write: it adds to the receiver and removes nothing from it.
+
+**Unknown code.** A call that no function of the program declares and that no entry of the model sources or flows is unknown code. Its result is the join of the taint of every argument and of the receiver. The step is `returned by`. A call whose callee is computed (`$f($x)`, `$obj->$m()`) is unknown code. Arguments and the receiver are not changed by the call. An entry that only names the call as a sink does not stop the default, so `$db->query($x)` gives a tainted result when `$x` is tainted. An entry that is a source or a flow does stop it: the result is only what the entries say. This is why a function that is modelled as returning a number, such as `count`, is listed in the model as a flow that removes every kind.
+
+**Method matching.** The receiver class of a call is known in these cases only:
+
+* `$this` inside a method of a class.
+* A parameter with a declared class that is not by-reference or variadic.
+* A variable, or a temporary, that every assignment in the function sets to `new C` for one class `C`.
+* A static call `C::m()` or `new C`, where `C` is named.
+
+`inferTypes` makes the last two decisions without following the flow, so a variable assigned `new A` in one branch and anything else in another has no known class. A class is accepted only if the program declares it or the model names it.
+
+With a known class, a model entry for a method applies when the class is, extends or implements the class of the entry. The hierarchy comes from the classes of all files of the program, through parents, traits and interfaces. A built-in class that the program does not declare, such as `PDO`, is a name only: `class Db extends PDO` makes `Db` match entries for `PDO`.
+
+With an unknown receiver, an entry applies only when it has `unknown-receiver: match`. The rule packs use it for the methods of the SQL classes that have common names (`query`, `exec`, `prepare`). Findings from such a match are less certain, as the receiver may be a class that is not a database.
+
+The model applies when the program does not declare the callee. If it does, the summary is used and the entries of the model for that name are not consulted. The exception is a callee guessed from the method name, below.
+
+### Calls and summaries
+
+**Labels.** At the entry of a function or method every parameter gets a `labelParam + i` item with all kinds, and `$this` gets a `labelThis` item. Closures, arrow functions and top-level code start from what they capture instead.
+
+**Summary.** After the fixpoint of its own dataflow, the analysis walks every reachable block once more, with `report` set. Sinks are checked and the summary is built in that pass. A summary records:
+
+| Field | Meaning |
+| --- | --- |
+| `paramToReturn[i]` | The kinds of parameter `i` that reach the return value. |
+| `thisToReturn` | The kinds of `$this` that reach the return value. |
+| `paramToThis[i]` | The kinds of parameter `i` that end up stored in `$this`. |
+| `returnSource`, `thisSource` | Real taint the function returns, or stores in `$this`, on its own. |
+| `paramSinks[i]`, `thisSinks` | The sinks that parameter `i`, or `$this`, reaches, with the trace from the entry of the function to the sink. A sink inside a callee is included. |
+
+`return` and `yield` count as returning. `$this` is read at every `return` and `throw`. Fields of `$this` are not told apart in a summary: a method sees the object as a whole, and a caller passes the flat taint of the receiver.
+
+**Applying a summary.** At a call, for each target function:
+
+* The result holds `returnSource`, the kinds of the receiver allowed by `thisToReturn`, and, for each argument bound to a parameter, the kinds allowed by `paramToReturn`. Each part gets a `returned by` step.
+* Each argument is checked against the sinks of the parameter it is bound to, and the receiver against `thisSinks`. A tainted value that reaches one is a finding when its taint is real, or a sink in the summary of the caller when it carries a label.
+* What the callee stores in `$this` (`thisSource` and `paramToThis`) is written to the receiver with a weak write, with the step `stored in the object by`.
+* For `new C(...)`, the value of the call is what the constructor stored. A class of the program without a constructor gives clean data.
+
+**Binding arguments to parameters.** A named argument goes to the parameter of that name. A positional argument goes to the parameter at its position, or to the variadic parameter if it is past the last one. An unpacked argument may fill every parameter from its position on.
+
+**Resolving the targets.**
+
+| Call | Targets |
+| --- | --- |
+| `f()` | Functions of the program with that name. In a namespace the namespaced candidate comes first, then the global one. If several files declare the name, those of the calling file win. |
+| `C::m()`, `new C`, receiver of known class | The method of the class or, failing that, the nearest inherited one. |
+| `$x->m()`, class unknown | Every method of the program called `m`, if there are at most 3 and the name does not start with `__`. The callee is guessed, so the model is applied as well. |
+
+When the callee was guessed, a sink that a summary already reported for the call is not reported again through the model entry of the same kind. A wrapper such as `Db::query($sql)` that calls `$this->pdo->query($sql)` is reported once, at the inner call:
+
+```php
+<?php
+class Db {
+  function query($sql) {
+    return $this->pdo->query($sql);
+  }
+}
+function find($db) {
+  $db->query('SELECT ' . $_GET['c']);
+}
+```
+
+```text
+w.php:4:12: Untrusted data from `$_GET["c"]` reaches `->query()` [php/sql-injection]
+    return $this->pdo->query($sql);
+      1. w.php:8  user input enters through `$_GET["c"]`
+      2. w.php:8  passed to `->query()`
+      3. w.php:4  reaches `->query()`
+```
+
+An object keeps its taint across calls:
+
+```php
+<?php
+class Greeting {
+  private $name;
+  function __construct($name) { $this->name = $name; }
+  function render() {
+    echo $this->name;
+  }
+}
+$g = new Greeting($_GET['n']);
+$g->render();
+```
+
+```text
+g.php:6:5: Untrusted data from `$_GET["n"]` reaches `echo` [php/reflected-xss]
+    echo $this->name;
+      1. g.php:9  user input enters through `$_GET["n"]`
+      2. g.php:9  assigned to `$g`
+      3. g.php:10  passed to `->render()`
+      4. g.php:6  reaches `echo`
+```
+
+**Fixpoint over the program.** `run` keeps a queue of units, one per function with a body, initially all of them. It analyzes a unit and compares the new summary with the old one. Traces are not compared, because they explain a flow and do not change it. If the summary changed, every unit that used it (its dependents, recorded when a summary is applied) goes back in the queue. The same happens to the files and closures that a unit hands taint to, when their captured state grows, and to the readers of the global store when it grows. Summaries only grow, so the process ends. As a defence, a unit is analyzed at most 12 times; a unit that is still queued after that keeps its last results and is counted in `Stats.NotSettled`.
+
+Recursion and mutual recursion need no special case: the first analysis of a callee sees an empty summary, and the caller is analyzed again when it grows. Order is deterministic: units are in file and function order, and sets of units are sorted by id.
+
+**Closures.** A closure is analyzed once, from what it captures at the point that creates it (its `use` variables and `$this`). Only real taint is passed on: a closure runs for several callers, so taint that depends on the inputs of the creating function is left out. The parameters of a closure are clean. A call `$f($x)` is a dynamic call, so the closure's summary is not used; a closure is only analyzed for sinks that its captured data reaches, and for sources inside it.
+
+### Includes and globals
+
+An included file runs in the scope of the `include` statement, so the top-level code of the file is analyzed once, as a unit, for everything that includes it.
+
+**Resolution of the path.** The path operand is flattened through the concatenations that built it into pieces that are constant text or unknown. The pieces become a pattern: constant text must match as written, and an unknown piece stands for one path segment (any text without `/`). What comes before the first constant piece says where the path starts, which is not known, so the pattern may match at any directory boundary. Leading `/`, `./` and `../` of the first constant piece are dropped for the same reason.
+
+| Path | Files followed |
+| --- | --- |
+| One literal (`'lib.php'`, `'inc/db.php'`) | The file at that path relative to the including file, if the program has it. Otherwise every file whose path is the text or ends with `/` and the text. |
+| `__DIR__ . '/lib/db.php'`, `ROOT . 'lib/db.php'` | Every file whose path is `lib/db.php` or ends with `/lib/db.php`. |
+| `ROOT . 'pages/' . $name` | The files directly inside a directory `pages`. |
+| `'pages/' . $page . '.php'` | The `.php` files directly inside a directory `pages`. |
+| `$dir . $page . '.php'`, `include $page` | None. The constant text fixes no directory, so the pattern would match every file. The include is not followed. |
+
+An include is followed to at most 16 files; a pattern that matches more is not followed at all. The including file itself is never a target.
+
+**What is handed over and what is taken back.** The included file starts from the real taint of the variables of the including code (and its static properties), with each origin marked with the including unit. When the file ends, it leaves back only the variables its code writes, directly or through its own includes. The includer takes back the taint that started inside the file, and the taint that the includer itself brought in. What other includers brought into the shared file is not returned. Without the mark, a page that sets `$html` from user input would make the shared `lib.php` return tainted `$html` to a page that set it to a constant.
+
+```php
+<?php
+$title = $_GET['t'];
+require __DIR__ . '/view.php';
+```
+
+```php
+<?php
+echo "<h1>$title</h1>";
+```
+
+```text
+view.php:2:1: Untrusted data from `$_GET["t"]` reaches `echo` [php/reflected-xss]
+    echo "<h1>$title</h1>";
+      1. index.php:2  user input enters through `$_GET["t"]`
+      2. view.php:2  reaches `echo`
+```
+
+The finding is at the sink, in `view.php`; the first trace step is in `index.php`.
+
+**Globals.** `global $x` in a function reads a store of the variables of the global scope. The store is the join of the state at the end of the top-level code of every file, without the taint that came in through an include. Which script ran before is not known inside a function, so any file may have set the variable. The store is not written by functions. When it grows, the functions that read it are analyzed again.
+
+### Findings and traces
+
+A finding is located at the sink: the `echo` or the call that reaches it. When the source is in a caller or another file, the finding is still at the sink, and the first step of the trace is where the data entered.
+
+A finding is one source and one sink. The key is the location of the sink, the location of the first trace step and the rule. A flow found through several callers, or through the model and a summary, is reported once. The same sink reached by several sources is reported once for each. A kind that the model has no rule for is not reported.
+
+The message is ``Untrusted data from `$_GET["name"]` reaches `echo` ``. It names the expression of the first step. It is `Untrusted data reaches ...` when the first step has none.
+
+A trace is a chain of steps, from the source to the sink. A step is added when:
+
+| Event | Step text |
+| --- | --- |
+| A source variable is read | `user input enters through` the expression |
+| A source call returns | `user input is returned by` the call |
+| A value is assigned to a variable or a static property | `assigned to` the place |
+| A flow of the model moves it | `passes through` the call |
+| A flow stores it in the receiver | `stored in the object by` the call |
+| Unknown code, or a summary, returns it | `returned by` the call |
+| A summary stores it in the receiver | `stored in the object by` the call |
+| A summary says the argument reaches a sink | `passed to` the call, followed by the steps of the callee |
+| `extract` or a computed variable name is written | `spread into variables by` `extract()`, or `written to a variable chosen at run time` |
+| The sink | `reaches` the sink |
+
+Assignments to temporaries add no step. A step at the same file and span as the previous one is not added, so the lines of one statement collapse. Steps are never reordered; they follow the one path along which the item was first found. When facts join, the provenance of the item that was there first stays, so the trace of a finding that two paths could produce shows one of them.
+
+A provenance chain holds at most 40 steps, which keeps loops from growing it. The trace that a summary carries for one sink, joined with the steps of the caller, is cut to 24 steps, keeping the first 12 and the last 12.
+
+The findings are sorted by file, line, column, rule and then the location of the source, so a run on the same input gives the same output.
+
+```php
+<?php
+function show($msg) {
+  $html = "<p>$msg</p>";
+  echo $html;
+}
+show($_POST['m']);
+```
+
+```text
+callee.php:4:3: Untrusted data from `$_POST["m"]` reaches `echo` [php/reflected-xss]
+    echo $html;
+      1. callee.php:6  user input enters through `$_POST["m"]`
+      2. callee.php:6  passed to `show()`
+      3. callee.php:3  assigned to `$html`
+      4. callee.php:4  reaches `echo`
+```
+
+### What the analysis does not do
+
+* **No path sensitivity.** A condition does not change the state. A guard such as `is_numeric($id)` followed by `exit` does not clear the taint.
+* **No quoting context.** A sanitizer removes its kinds wherever the value is used. A value escaped for a quoted SQL string and then used without quotes is considered safe.
+* **`+` on arrays is clean.** Binary operators give clean data, although `+` joins arrays.
+* **No aliasing.** `$b =& $a` is a copy at that point. A later write through one name is not seen through the other. Assigning an object copies its cell.
+* **Fields one level deep.** `$a['x']['y']` and `$a['x']['z']` are one field. Fields written inside a method are summarized as the object as a whole.
+* **Callbacks.** The parameters of a closure are clean. A closure passed to `array_map` or `usort` is not given the taint of the array. Data a closure captures that depends on the parameters of the creating function is dropped.
+* **Output through parameters.** A callee does not write back to its arguments. Only the receiver is updated. Taint that a function stores in an object it receives as a parameter, or in a by-reference parameter, is lost to the caller.
+* **Functions do not write globals.** `global $x; $x = ...` in a function does not reach the store. Static properties are tracked inside one function and through includes, not between functions.
+* **Exceptions carry no taint.** The variable of a `catch` is clean.
+* **No second-order flows.** Data from a database, a session or a file is not a source, unless the model names the call that reads it.
+* **Dynamic includes with no constant part are not followed**, and neither is a path that ends in constant text that matches no file.
+* **Dynamic calls are unknown code.** `$f($x)` and `$obj->$m()` give the join of the arguments and do not use summaries or sinks.
+* **Summaries do not depend on the caller.** A function has one summary for all of its callers, parametric in its inputs. Values are not tracked, so a call that passes a constant is the same as any other for what the function does. The receiver is one value: if one field of an object is tainted, a method that returns something from `$this` returns taint. A method guessed from its name may be the wrong one.
+* **Bounds.** Each one makes the analysis lose precision and not stop.
+
+| Bound | Value | Past it |
+| --- | --- | --- |
+| Origins per fact and label | 8 | Taint of further origins joins the first item. It is reported under that origin. |
+| Fields per cell | 16 | Fields fold into the whole value. |
+| Visits per block in the solver | 1000 | The function is counted in `Stats.NotSolved`. The states so far are used. |
+| Runs per function | 12 | The last results are kept, and the function is counted in `Stats.NotSettled`. |
+| Sinks per input in a summary | 16 | The first 16 by file, line and column are kept. Callers do not see the others. |
+| Candidates per method name | 3 | The call is unknown code. |
+| Include targets | 16 | The include is not followed. |
+| Pieces of an include path | 64 | The rest of the path counts as unknown. |
+| Steps in a provenance chain | 40 | The chain stops growing. |
+| Steps in a summary trace | 24 | The middle is dropped. |
+| Taint kinds in a model | 32 | The model is rejected. |
