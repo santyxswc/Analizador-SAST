@@ -1,0 +1,47 @@
+name: Fuzz
+
+# The pull request checks fuzz the frontend for twenty seconds. This runs
+# every target for longer, once a day, on the main branch.
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: FuzzAnalyze
+            package: ./internal/adapters/phpfrontend
+          - target: FuzzBladeToPHP
+            package: ./internal/adapters/phpfrontend
+          - target: FuzzLoad
+            package: ./internal/adapters/rules
+          - target: FuzzHarmlessPattern
+            package: ./internal/taint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          PACKAGE: ${{ matrix.package }}
+        # A failure prints the input that caused it, with the command to
+        # run it again.
+        run: go test "${PACKAGE}" -run '^$' -fuzz "^${TARGET}\$" -fuzztime 5m

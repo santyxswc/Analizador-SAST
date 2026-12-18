@@ -142,7 +142,7 @@ jobs:
       - uses: santyxswc/sink-php@<commit-or-tag>
 ```
 
-Inputs: `path` (default `.`), `rules` (project rules directory), `sarif` (report path, default `sink-php.sarif`), `upload` (default `true`) and `fail-on` (`any`, `low`, `medium`, `high` or `critical`; the default, `none`, never fails the step). Outputs: `sarif` and `findings`, the number of findings.
+Inputs: `path` (default `.`), `rules` (project rules directory), `sarif` (report path, default `sink-php.sarif`), `upload` (default `true`), `fail-on` (`any`, `low`, `medium`, `high` or `critical`; the default, `none`, never fails the step) and `suppressions` (`false` reports findings that `sink-php:ignore` comments silence, for scans of pull requests from outside). Outputs: `sarif` and `findings`, the number of findings.
 
 ## Why another analyzer
 
