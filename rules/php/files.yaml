@@ -125,3 +125,27 @@ sanitizers:
     function: basename
     from: arg[0]
     removes: [path, include]
+
+  # What a file holds is not the path that named it: the result of reading
+  # a file does not carry the taint of the path. The request body, read
+  # through php://input, is a source of its own (core.yaml). Whether the
+  # contents of a file can be trusted is a second-order question this
+  # analysis does not ask.
+  - id: php.file-get-contents.contents
+    function: file_get_contents
+    removes: all
+  - id: php.file.contents
+    function: file
+    removes: all
+  - id: php.file-exists
+    function: file_exists
+    removes: all
+  - id: php.is-file
+    function: is_file
+    removes: all
+  - id: php.is-dir
+    function: is_dir
+    removes: all
+  - id: php.filesize
+    function: filesize
+    removes: all

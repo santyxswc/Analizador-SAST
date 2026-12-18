@@ -54,6 +54,9 @@ type analysis struct {
 	concats map[int]*ir.Instr // temporaries built by concatenation, for include paths
 	views   map[int][]*unit   // temporaries that hold a rendered template, with the template files
 	written map[string]bool   // top-level code: the variables it assigns
+
+	refine    map[int][]refinement // what the branch at the end of a block says, by block
+	guardKeys map[string][]string  // the guards there may be about each variable
 }
 
 // newAnalysis prepares the analysis of a unit.
@@ -73,6 +76,7 @@ func newAnalysis(eng *Engine, u *unit) *analysis {
 		},
 	}
 	a.inferTypes()
+	a.findGuards()
 	if u.fn.Kind == ir.FuncMain {
 		a.findWrites()
 	}
@@ -327,7 +331,22 @@ func (a *analysis) source(p ir.Place) *Source {
 	if p.Root != ir.RootVar {
 		return nil
 	}
-	return a.eng.sourceVars[p.Name]
+	s := a.eng.sourceVars[p.Name]
+	if s == nil || len(s.Keys) == 0 {
+		return s
+	}
+	for _, acc := range p.Path {
+		c, ok := acc.Key.(ir.Const)
+		if acc.Kind != ir.AccIndex || !ok || c.Kind != ir.ConstString {
+			continue
+		}
+		for _, key := range s.Keys {
+			if prefix, isPrefix := strings.CutSuffix(key, "*"); c.Text == key || isPrefix && strings.HasPrefix(c.Text, prefix) {
+				return s
+			}
+		}
+	}
+	return nil
 }
 
 // cellOf returns the cell of a bare variable, with the taint of unknown
@@ -342,8 +361,18 @@ func (a *analysis) cellOf(e *env, p ir.Place) cell {
 	return c
 }
 
-// read returns the taint of a value: of everything reachable from it.
+// read returns the taint of a value: of everything reachable from it, less
+// what a check has shown harmless.
 func (a *analysis) read(e *env, v ir.Value, span ir.Span) fact {
+	p, ok := v.(ir.Place)
+	if !ok {
+		return nil
+	}
+	return a.guarded(e, p, a.readRaw(e, v, span))
+}
+
+// readRaw is read without the guards.
+func (a *analysis) readRaw(e *env, v ir.Value, span ir.Span) fact {
 	p, ok := v.(ir.Place)
 	if !ok {
 		return nil
@@ -409,8 +438,18 @@ func named(p ir.Place) bool { return p.Root == ir.RootVar || p.Root == ir.RootCl
 // key or a deeper path adds to it.
 func (a *analysis) write(e *env, dst ir.Place, f fact, span ir.Span) {
 	if a.source(dst) != nil {
+		// A source cannot be made dirtier, but a clean value stored in
+		// one of its elements replaces what the request sent.
+		if sourceElement(a, dst) {
+			if len(f) == 0 {
+				e.set(guardPrefix+dst.String(), guardCell(a.all))
+			} else {
+				e.set(guardPrefix+dst.String(), cell{})
+			}
+		}
 		return
 	}
+	a.unguard(e, dst)
 	if named(dst) {
 		f = f.step(a.path, span, "assigned to `"+dst.String()+"`")
 	}
@@ -439,6 +478,7 @@ func (a *analysis) weakWrite(e *env, v ir.Value, f fact) {
 	if !ok || len(f) == 0 || a.source(dst) != nil {
 		return
 	}
+	a.unguard(e, dst)
 	key := a.key(dst)
 	c := e.m[key]
 	if len(dst.Path) > 0 {
@@ -605,6 +645,10 @@ func (a *analysis) assign(e *env, in *ir.Instr) {
 		return
 	}
 	c := a.cellOf(e, src)
+	if a.guardKeys != nil {
+		c = c.mapFacts(func(f fact) fact { return a.guarded(e, src, f) })
+		a.unguard(e, *in.Dst)
+	}
 	if named(*in.Dst) && !c.empty() {
 		text := "assigned to `" + in.Dst.String() + "`"
 		c = c.mapFacts(func(f fact) fact { return f.step(a.path, in.Span, text) })
@@ -1124,8 +1168,16 @@ func (a *analysis) model(e *env, in *ir.Instr, k matchKey, class string, args []
 		if !match(&s.Matcher) {
 			continue
 		}
+		if s.Equals != "" {
+			if value, ok := constString(in.Args, s.Arg); !ok || !strings.EqualFold(value, s.Equals) {
+				continue
+			}
+		}
 		matched = true
 		what := "`" + desc + "`"
+		if s.Equals != "" {
+			what = "`" + strings.TrimSuffix(desc, "()") + "(\"" + s.Equals + "\")`"
+		}
 		out = join(out, fact{{label: labelSource, from: origin{path: a.path, span: in.Span}, kinds: s.Kinds, why: &Step{
 			Path: a.path, Span: in.Span, Text: "user input is returned by " + what, What: what,
 		}}})

@@ -72,6 +72,7 @@ type rawFile struct {
 	Sinks       yaml.Node `yaml:"sinks"`
 	Sanitizers  yaml.Node `yaml:"sanitizers"`
 	Propagators yaml.Node `yaml:"propagators"`
+	Guards      yaml.Node `yaml:"guards"`
 }
 
 // rawKind is an entry of "kinds".
@@ -112,6 +113,9 @@ type rawMethod struct {
 type rawSource struct {
 	ID         yaml.Node `yaml:"id"`
 	Variable   yaml.Node `yaml:"variable"`
+	Keys       yaml.Node `yaml:"keys"`
+	Arg        yaml.Node `yaml:"arg"`
+	Equals     yaml.Node `yaml:"equals"`
 	Kinds      yaml.Node `yaml:"kinds"`
 	rawMatcher `yaml:",inline"`
 }
@@ -132,6 +136,16 @@ type rawSanitizer struct {
 	To         yaml.Node `yaml:"to"`
 	Removes    yaml.Node `yaml:"removes"`
 	rawMatcher `yaml:",inline"`
+}
+
+// rawGuard is an entry of "guards".
+type rawGuard struct {
+	ID          yaml.Node `yaml:"id"`
+	Arg         yaml.Node `yaml:"arg"`
+	Removes     yaml.Node `yaml:"removes"`
+	Trusted     yaml.Node `yaml:"trusted"`
+	SafePattern yaml.Node `yaml:"safe-pattern"`
+	rawMatcher  `yaml:",inline"`
 }
 
 // rawPropagator is an entry of "propagators".

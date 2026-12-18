@@ -255,6 +255,15 @@ func TestSemanticErrors(t *testing.T) {
 			"a.yaml": header + "sinks:\n  - id: x\n    function: f\n    arg: 0\n    kind: sql\n",
 			"b.yaml": "version: 1\nsanitizers:\n  - id: x\n    function: g\n    removes: all\n",
 		}, `pack/b.yaml:3:9: id "x" is already used at pack/a.yaml:19`},
+		{"guard on a method", map[string]string{
+			"a.yaml": header + "guards:\n  - id: g\n    method: { class: A, name: ok }\n    arg: 0\n    removes: all\n",
+		}, `pack/a.yaml:19:5: `},
+		{"guard without arg", map[string]string{
+			"a.yaml": header + "guards:\n  - id: g\n    function: ok\n    removes: all\n",
+		}, `pack/a.yaml:19:5: missing required key "arg"`},
+		{"guard that trusts its own argument", map[string]string{
+			"a.yaml": header + "guards:\n  - id: g\n    function: ok\n    arg: 0\n    trusted: [0]\n    removes: all\n",
+		}, `pack/a.yaml:22:15: trusted lists other arguments than arg`},
 		{"duplicate kind", map[string]string{
 			"a.yaml": header,
 			"b.yaml": "version: 1\nkinds:\n  - id: sql\n",

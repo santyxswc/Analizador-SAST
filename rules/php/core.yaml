@@ -181,3 +181,42 @@ sources:
   # Request superglobals an attacker controls directly.
   - id: php.superglobals
     variable: [$_GET, $_POST, $_REQUEST, $_COOKIE]
+
+  # $_SERVER mixes what the client sends with what the server sets. Only the
+  # elements the request controls are sources: the headers, and the parts
+  # of the URL. Read with a key that is not written in the code, $_SERVER is
+  # not treated as a source.
+  - id: php.server
+    variable: $_SERVER
+    keys:
+      - HTTP_*
+      - REQUEST_URI
+      - QUERY_STRING
+      - PATH_INFO
+      - PATH_TRANSLATED
+      - PHP_SELF
+      - ORIG_PATH_INFO
+      - PHP_AUTH_USER
+      - PHP_AUTH_PW
+      - CONTENT_TYPE
+
+  # An uploaded file: the client names it and says what type it is. The
+  # temporary name and the size are set by PHP.
+  - id: php.files
+    variable: $_FILES
+    keys: [name, type, full_path]
+
+  # The raw body of the request, which is where JSON APIs get their input.
+  # An open stream is tainted too: what is read from it carries the taint.
+  - id: php.request-body
+    function: file_get_contents
+    arg: 0
+    equals: php://input
+  - id: php.request-body.fopen
+    function: fopen
+    arg: 0
+    equals: php://input
+  - id: php.request-body.file
+    function: file
+    arg: 0
+    equals: php://input

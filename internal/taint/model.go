@@ -83,9 +83,22 @@ type Source struct {
 	// the variable or any element of it yields tainted data.
 	Variables []string
 
+	// Keys, when not empty, limits a variable source to some of its
+	// elements: the read is tainted only when a key written in the code
+	// is one of these. A key ending in "*" matches by prefix. $_SERVER
+	// holds request headers next to values the server sets itself.
+	Keys []string
+
 	// Matcher, when its Kind is set, makes the return value of the matched
 	// call tainted.
 	Matcher Matcher
+
+	// Equals, when not empty, limits a call source to the calls whose
+	// argument Arg is this string constant, compared without case:
+	// file_get_contents('php://input') reads the body of the request,
+	// other paths do not.
+	Arg    int
+	Equals string
 
 	Kinds Kinds // the kinds the data is tainted for
 }
@@ -109,6 +122,27 @@ type Flow struct {
 	From    Position // PosArg, PosAllArgs or PosReceiver
 	To      Position // PosReturn or PosReceiver
 	Removes Kinds
+}
+
+// Guard says that a function checks one of its arguments: where the call
+// returned true, the argument is harmless for some kinds. is_numeric($id)
+// is one; in_array($page, $allowed) is another, as long as the list itself
+// is not request data.
+type Guard struct {
+	ID      string
+	Matcher Matcher // a function
+	Arg     int     // the argument that is checked
+	Removes Kinds
+
+	// Trusted are the arguments that must carry no taint for the check to
+	// count: the list of in_array.
+	Trusted []int
+
+	// Pattern is the argument that holds a regular expression, or -1. The
+	// check counts only when the expression is a constant that matches
+	// the whole value and lets through nothing but letters, digits, "_",
+	// "-" and ".".
+	Pattern int
 }
 
 // Template says that a call renders a template file with data: the keys of
@@ -166,6 +200,7 @@ type Model struct {
 	Sources []Source
 	Sinks   []Sink
 	Flows   []Flow
+	Guards  []Guard
 
 	Templates     []Template
 	EntryPoints   []EntryPoint
@@ -274,6 +309,22 @@ func (m *Model) Validate() error {
 		}
 		if !all.Has(f.Removes) {
 			return fmt.Errorf("%s: a flow removes only declared kinds", f.ID)
+		}
+	}
+	for _, g := range m.Guards {
+		if err := matcher(g.ID, g.Matcher, true); err != nil {
+			return err
+		}
+		if g.Matcher.Kind != MatchFunction || g.Arg < 0 || g.Pattern < -1 || g.Pattern == g.Arg {
+			return fmt.Errorf("%s: a guard is a function that checks one of its arguments", g.ID)
+		}
+		if g.Removes == 0 || !all.Has(g.Removes) {
+			return fmt.Errorf("%s: a guard removes at least one declared kind", g.ID)
+		}
+		for _, t := range g.Trusted {
+			if t < 0 || t == g.Arg {
+				return fmt.Errorf("%s: the trusted arguments of a guard are other arguments", g.ID)
+			}
 		}
 	}
 	for _, t := range m.Templates {

@@ -43,6 +43,11 @@ sanitizers:
     function: htmlentities
     from: arg[0]
     removes: [html]
+  # highlight_string returns the code as HTML, with its text escaped.
+  - id: php.highlight-string
+    function: highlight_string
+    from: arg[0]
+    removes: [html]
   - id: php.strip-tags
     function: strip_tags
     from: arg[0]

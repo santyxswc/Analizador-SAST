@@ -129,8 +129,9 @@ type Engine struct {
 	sinks       map[matchKey][]*Sink
 	flows       map[matchKey][]*Flow
 	templates   map[matchKey][]*Template
-	withMethods map[string]bool // methods that add data to a rendered template
-	classes     map[string]bool // classes the model names
+	guards      map[string][]*Guard // by function name
+	withMethods map[string]bool     // methods that add data to a rendered template
+	classes     map[string]bool     // classes the model names
 
 	includes map[*ir.Instr][]*unit // resolved include statements
 
@@ -159,6 +160,7 @@ func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 		sinks:       map[matchKey][]*Sink{},
 		flows:       map[matchKey][]*Flow{},
 		templates:   map[matchKey][]*Template{},
+		guards:      map[string][]*Guard{},
 		withMethods: map[string]bool{},
 		classes:     map[string]bool{},
 
@@ -170,6 +172,10 @@ func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 			eng.classes[m.Class] = true
 		}
 		return matchKey{m.Kind, m.Name}
+	}
+	for i := range model.Guards {
+		g := &model.Guards[i]
+		eng.guards[g.Matcher.Name] = append(eng.guards[g.Matcher.Name], g)
 	}
 	for i := range model.Sources {
 		s := &model.Sources[i]

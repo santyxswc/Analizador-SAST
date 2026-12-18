@@ -111,6 +111,7 @@ func build(files []*ruleFile) (*taint.Model, error) {
 		b.section(f, &f.raw.Sinks, "sinks", func(n *yaml.Node) { b.sink(f.path, n) })
 		b.section(f, &f.raw.Sanitizers, "sanitizers", func(n *yaml.Node) { b.sanitizer(f.path, n) })
 		b.section(f, &f.raw.Propagators, "propagators", func(n *yaml.Node) { b.propagator(f.path, n) })
+		b.section(f, &f.raw.Guards, "guards", func(n *yaml.Node) { b.guard(f.path, n) })
 	}
 	for _, s := range b.sinkKinds {
 		bit, ok := b.kindBits[s.name]
@@ -301,6 +302,24 @@ func (b *builder) source(path string, n *yaml.Node) {
 			return
 		}
 		s.Variables = vars
+		if r.Arg.Kind != 0 || r.Equals.Kind != 0 {
+			b.fail(nodeError(path, n, "arg and equals apply only to a source that is a call"))
+			return
+		}
+		if r.Keys.Kind != 0 {
+			if r.Keys.Kind != yaml.SequenceNode || len(r.Keys.Content) == 0 {
+				b.fail(nodeError(path, &r.Keys, "keys is a non-empty list of array keys, found %s", describe(&r.Keys)))
+				return
+			}
+			for _, item := range r.Keys.Content {
+				key, err := name(path, item, "keys")
+				if err != nil {
+					b.fail(err)
+					return
+				}
+				s.Keys = append(s.Keys, key)
+			}
+		}
 	} else {
 		m, err := matcher(path, n, &r.rawMatcher, "variable, function, method or construct")
 		if err != nil {
@@ -308,6 +327,24 @@ func (b *builder) source(path string, n *yaml.Node) {
 			return
 		}
 		s.Matcher = m
+		if r.Keys.Kind != 0 {
+			b.fail(nodeError(path, &r.Keys, "keys applies only to a source that is a variable"))
+			return
+		}
+		if (r.Arg.Kind != 0) != (r.Equals.Kind != 0) {
+			b.fail(nodeError(path, n, "arg and equals are given together"))
+			return
+		}
+		if r.Equals.Kind != 0 {
+			if s.Arg, err = argIndex(path, n, &r.Arg, "arg", true); err != nil {
+				b.fail(err)
+				return
+			}
+			if s.Equals, err = text(path, &r.Equals, "equals"); err != nil {
+				b.fail(err)
+				return
+			}
+		}
 	}
 	if r.Kinds.Kind != 0 {
 		k, err := b.kindSet(path, &r.Kinds, "kinds")
@@ -400,6 +437,92 @@ func (b *builder) sanitizer(path string, n *yaml.Node) {
 		return
 	}
 	b.m.Flows = append(b.m.Flows, taint.Flow{ID: id, Matcher: m, From: from, To: to, Removes: removes})
+}
+
+// guard adds one validation check: a function that returns true only when
+// one of its arguments is harmless for the kinds it removes.
+func (b *builder) guard(path string, n *yaml.Node) {
+	var r rawGuard
+	if err := decodeStrict(path, n, &r); err != nil {
+		b.fail(err)
+		return
+	}
+	id, ok := b.entryID(path, n, &r.ID)
+	if !ok {
+		return
+	}
+	m, err := matcher(path, n, &r.rawMatcher, "function")
+	if err != nil {
+		b.fail(err)
+		return
+	}
+	if m.Kind != taint.MatchFunction {
+		b.fail(nodeError(path, n, "a guard is a function"))
+		return
+	}
+	arg, err := argIndex(path, n, &r.Arg, "arg", true)
+	if err != nil {
+		b.fail(err)
+		return
+	}
+	if r.Removes.Kind == 0 {
+		b.fail(nodeError(path, n, "missing required key \"removes\""))
+		return
+	}
+	removes, err := b.kindSet(path, &r.Removes, "removes")
+	if err != nil {
+		b.fail(err)
+		return
+	}
+	g := taint.Guard{ID: id, Matcher: m, Arg: arg, Removes: removes, Pattern: -1}
+	if r.SafePattern.Kind != 0 {
+		if g.Pattern, err = argIndex(path, n, &r.SafePattern, "safe-pattern", true); err != nil {
+			b.fail(err)
+			return
+		}
+		if g.Pattern == arg {
+			b.fail(nodeError(path, &r.SafePattern, "safe-pattern is another argument than arg"))
+			return
+		}
+	}
+	if r.Trusted.Kind != 0 {
+		if r.Trusted.Kind != yaml.SequenceNode || len(r.Trusted.Content) == 0 {
+			b.fail(nodeError(path, &r.Trusted, "trusted is a list of argument positions, found %s", describe(&r.Trusted)))
+			return
+		}
+		for _, item := range r.Trusted.Content {
+			t, err := argIndex(path, n, item, "trusted", true)
+			if err != nil {
+				b.fail(err)
+				return
+			}
+			if t == arg {
+				b.fail(nodeError(path, item, "trusted lists other arguments than arg"))
+				return
+			}
+			g.Trusted = append(g.Trusted, t)
+		}
+	}
+	b.m.Guards = append(b.m.Guards, g)
+}
+
+// argIndex reads an argument position written as a plain non-negative
+// integer.
+func argIndex(path string, entry, n *yaml.Node, key string, required bool) (int, error) {
+	if n.Kind == 0 {
+		if required {
+			return 0, nodeError(path, entry, "missing required key %q", key)
+		}
+		return -1, nil
+	}
+	if n.Kind != yaml.ScalarNode || n.Tag != "!!int" || !isDecimal(n.Value) {
+		return 0, nodeError(path, n, "%s is a non-negative integer in plain decimal, found %s", key, describe(n))
+	}
+	i, err := strconv.Atoi(n.Value)
+	if err != nil || i > maxArgIndex {
+		return 0, nodeError(path, n, "%s %s is larger than %d", key, n.Value, maxArgIndex)
+	}
+	return i, nil
 }
 
 // propagator adds one flow that keeps every kind. "from" is required, as a

@@ -1,0 +1,86 @@
+# Validation checks of PHP: functions that return true only for values that
+# are harmless. On the branch where the check passed, the checked argument
+# loses the kinds listed. The engine also knows, without an entry here, that
+# a value equal to a string constant is that constant.
+
+version: 1
+
+guards:
+  # Numbers. is_numeric also accepts "1e5", " 1" and ".5": still nothing
+  # that carries SQL, markup, a command or a path.
+  - id: php.guard.is-numeric
+    function: is_numeric
+    arg: 0
+    removes: all
+  - id: php.guard.ctype-digit
+    function: ctype_digit
+    arg: 0
+    removes: all
+  - id: php.guard.is-int
+    function: is_int
+    arg: 0
+    removes: all
+  - id: php.guard.is-integer
+    function: is_integer
+    arg: 0
+    removes: all
+  - id: php.guard.is-long
+    function: is_long
+    arg: 0
+    removes: all
+  - id: php.guard.is-float
+    function: is_float
+    arg: 0
+    removes: all
+  - id: php.guard.is-double
+    function: is_double
+    arg: 0
+    removes: all
+  - id: php.guard.is-bool
+    function: is_bool
+    arg: 0
+    removes: all
+
+  # Letters and digits only.
+  - id: php.guard.ctype-alnum
+    function: ctype_alnum
+    arg: 0
+    removes: all
+  - id: php.guard.ctype-alpha
+    function: ctype_alpha
+    arg: 0
+    removes: all
+  - id: php.guard.ctype-xdigit
+    function: ctype_xdigit
+    arg: 0
+    removes: all
+  - id: php.guard.ctype-lower
+    function: ctype_lower
+    arg: 0
+    removes: all
+  - id: php.guard.ctype-upper
+    function: ctype_upper
+    arg: 0
+    removes: all
+
+  # An allow-list. The check counts only when the list is not request data.
+  # Without the third argument the comparison is loose, and 0 == "abc" held
+  # before PHP 8: a list of strings is what makes this safe.
+  - id: php.guard.in-array
+    function: in_array
+    arg: 0
+    trusted: [1]
+    removes: all
+  - id: php.guard.array-key-exists
+    function: array_key_exists
+    arg: 0
+    trusted: [1]
+    removes: all
+
+  # A regular expression that matches the whole value and lets through only
+  # letters, digits, "_", "-" and ".". Any other expression says nothing.
+  - id: php.guard.preg-match
+    function: preg_match
+    arg: 1
+    safe-pattern: 0
+    removes: all

@@ -35,6 +35,15 @@ type Analysis[F any] interface {
 	Transfer(block *ir.Block, in F) F
 }
 
+// Refiner is an optional part of an analysis that learns from the way out
+// of a block: on the edge to the successor with index succ in the block's
+// terminator, the state is what Refine returns instead of the state after
+// the block. For a branch, index 0 is the edge taken when the condition
+// holds. Edges to exception handlers are not refined.
+type Refiner[F any] interface {
+	Refine(block *ir.Block, succ int, out F) F
+}
+
 // maxVisitsPerBlock bounds the work the solver does, as a defence against
 // an analysis that does not converge. A correct analysis never reaches it.
 const maxVisitsPerBlock = 1000
@@ -57,6 +66,7 @@ func Solve[F any](fn *ir.Function, a Analysis[F]) (in []F, reached []bool, err e
 	// Blocks are numbered in reverse postorder, so taking the lowest
 	// pending block first visits predecessors before successors, except
 	// around loops.
+	refiner, _ := a.(Refiner[F])
 	pending := &blockQueue{queued: make([]bool, n)}
 	in[0], reached[0] = a.Entry(), true
 	pending.add(0)
@@ -70,7 +80,7 @@ func Solve[F any](fn *ir.Function, a Analysis[F]) (in []F, reached []bool, err e
 		block := fn.Blocks[id]
 		out := a.Transfer(block, in[id])
 
-		propagate := func(succ int) {
+		propagateState := func(succ int, out F) {
 			if !reached[succ] {
 				in[succ], reached[succ] = out, true
 				pending.add(succ)
@@ -81,11 +91,15 @@ func Solve[F any](fn *ir.Function, a Analysis[F]) (in []F, reached []bool, err e
 				pending.add(succ)
 			}
 		}
-		for _, s := range block.Term.Succs {
-			propagate(s)
+		for i, s := range block.Term.Succs {
+			if refiner != nil {
+				propagateState(s, refiner.Refine(block, i, out))
+				continue
+			}
+			propagateState(s, out)
 		}
 		for _, h := range block.Handlers {
-			propagate(h)
+			propagateState(h, out)
 		}
 	}
 	return in, reached, nil

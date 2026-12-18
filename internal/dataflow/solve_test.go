@@ -154,3 +154,36 @@ func TestSolveEmptyFunction(t *testing.T) {
 		t.Errorf("got %v %v %v", in, reached, err)
 	}
 }
+
+// refined is assigned with a refiner: the edge taken when the condition of
+// a branch holds knows one more thing.
+type refined struct{ assigned }
+
+func (refined) Refine(block *ir.Block, succ int, out set) set {
+	if block.Term.Kind != ir.TermBranch || succ != 0 {
+		return out
+	}
+	more := set{"checked": true}
+	for k := range out {
+		more[k] = true
+	}
+	return more
+}
+
+func TestSolveRefinesEdges(t *testing.T) {
+	f := build(
+		&ir.Block{Instrs: set1("a"), Term: branch(1, 2)},
+		&ir.Block{Term: jump(3)},
+		&ir.Block{Term: ret},
+		&ir.Block{Term: ret},
+	)
+	in, _, err := Solve[set](f, refined{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"", "a,checked", "a", "a,checked"} {
+		if names(in[i]) != want {
+			t.Errorf("block %d: state=%q, want %q", i, names(in[i]), want)
+		}
+	}
+}

@@ -190,6 +190,48 @@ func TestFieldsAndArrays(t *testing.T) {
 	})
 }
 
+func TestMoreSources(t *testing.T) {
+	run(t, []testCase{
+		{"request headers", "echo $_SERVER['HTTP_USER_AGENT'];\necho $_SERVER['REQUEST_URI'];\necho $_SERVER['DOCUMENT_ROOT'];\necho $_SERVER[$k];",
+			[]string{at(2, xss), at(3, xss)}},
+		{"uploaded file", "$f = $_FILES['doc'];\nmove_uploaded_file($_FILES['doc']['tmp_name'], '/srv/up/' . $_FILES['doc']['name']);\nmove_uploaded_file($_FILES['doc']['tmp_name'], '/srv/up/x');",
+			[]string{at(3, "php/path-traversal")}},
+		{"request body", "$in = json_decode(file_get_contents('php://input'), true);\nsystem('ping ' . $in['host']);\necho file_get_contents('/etc/motd');",
+			[]string{at(3, "php/command-injection")}},
+		{"request body through a stream", "$h = fopen('php://input', 'r');\n$body = stream_get_contents($h);\necho $body;\n$g = fopen('/tmp/x', 'r');\necho fread($g, 10);",
+			[]string{at(4, xss)}},
+		{"file contents are not the path", "$name = $_GET['f'];\n$text = file_get_contents('/srv/docs/' . basename($name));\necho $text;", nil},
+	})
+}
+
+func TestValidationGuards(t *testing.T) {
+	run(t, []testCase{
+		{"exit unless numeric", "$id = $_GET['id'];\nif (!is_numeric($id)) {\n  exit;\n}\nmysqli_query($db, \"SELECT $id\");\necho $id;", nil},
+		{"only inside the checked branch", "$id = $_GET['id'];\nif (ctype_digit($id)) {\n  echo $id;\n}\necho $id;", []string{at(6, xss)}},
+		{"the failed branch stays tainted", "$id = $_GET['id'];\nif (is_numeric($id)) {\n  echo 'ok';\n} else {\n  echo $id;\n}", []string{at(6, xss)}},
+		{"all operands of and", "$o = explode('.', $_GET['ip']);\nif (is_numeric($o[0]) && is_numeric($o[1])) {\n  system('ping ' . $o[0] . '.' . $o[1]);\n  system('ping ' . $o[2]);\n}",
+			[]string{at(5, "php/command-injection")}},
+		{"either operand of or is not enough", "$a = $_GET['a'];\nif (is_numeric($a) || $force) {\n  echo $a;\n}", []string{at(4, xss)}},
+		{"or of failed checks, then exit", "$a = $_GET['a'];\n$b = $_GET['b'];\nif (!is_numeric($a) || !ctype_alnum($b)) {\n  return;\n}\necho $a, $b;", nil},
+		{"a new value forgets the check", "$id = $_GET['id'];\nif (is_numeric($id)) {\n  $id = $_GET['other'];\n  echo $id;\n}", []string{at(5, xss)}},
+		{"a check before a loop that rewrites", "$v = $_GET['v'];\nif (!is_numeric($v)) {\n  exit;\n}\nwhile ($c) {\n  echo $v;\n  $v = $_GET['w'];\n}", []string{at(7, xss)}},
+		{"the copy made after the check is clean", "$id = $_GET['id'];\n$raw = $id;\nif (is_numeric($id)) {\n  $n = $id;\n  echo $n;\n  echo $raw;\n}", []string{at(7, xss)}},
+		{"element of a source", "if (isset($_GET['n']) && is_numeric($_GET['n'])) {\n  echo $_GET['n'];\n  echo $_GET['m'];\n}", []string{at(4, xss)}},
+		{"allow-list", "$pages = ['home', 'about'];\n$p = $_GET['p'];\nif (in_array($p, $pages)) {\n  include \"pages/$p.php\";\n}", nil},
+		{"allow-list chosen by the request", "$p = $_GET['p'];\nif (in_array($p, $_POST['pages'])) {\n  echo $p;\n}", []string{at(4, xss)}},
+		{"equal to a constant", "$p = $_GET['p'];\nif ($p !== 'a.php' && $p != 'b.php') {\n  exit;\n}\ninclude $p;", nil},
+		{"loosely equal to a number", "$p = $_GET['p'];\nif ($p == 1) {\n  echo $p;\n}\nif ($p === 1) {\n  echo $p;\n}", []string{at(4, xss)}},
+		{"switch cases", "$x = $_GET['x'];\nswitch ($x) {\n  case 'a':\n  case 'b':\n    echo $x;\n    break;\n  default:\n    echo $x;\n}", []string{at(9, xss)}},
+		{"anchored pattern", "$x = $_GET['x'];\nif (preg_match('/^[a-z0-9_-]+$/i', $x)) {\n  echo $x;\n}\nif (preg_match('/^\\d+\\.\\d+$/', $x)) {\n  echo $x;\n}", nil},
+		{"pattern that is not anchored", "$x = $_GET['x'];\nif (preg_match('/[a-z]+/', $x)) {\n  echo $x;\n}\nif (preg_match('/^.*$/', $x)) {\n  echo $x;\n}",
+			[]string{at(4, xss), at(7, xss)}},
+		{"ternary", "$x = $_GET['x'];\necho is_numeric($x) ? $x : 0;\necho is_numeric($x) ? 0 : $x;", []string{at(4, xss)}},
+		{"clean value stored in a source", "$_GET['page'] = 'home';\necho $_GET['page'];\necho $_GET['other'];", []string{at(4, xss)}},
+		{"stored on one path only", "if ($c) {\n  $_GET['page'] = 'home';\n}\necho $_GET['page'];", []string{at(5, xss)}},
+		{"default for a missing or bad value", "if (!isset($_COOKIE['l']) || !in_array($_COOKIE['l'], ['en', 'es'])) {\n  $_COOKIE['l'] = 'en';\n}\necho $_COOKIE['l'];", nil},
+	})
+}
+
 func TestControlFlow(t *testing.T) {
 	run(t, []testCase{
 		{"either branch", "if ($c) {\n  $v = $_GET['q'];\n} else {\n  $v = 'safe';\n}\necho $v;", []string{at(7, xss)}},

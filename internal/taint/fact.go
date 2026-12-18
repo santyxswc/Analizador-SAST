@@ -354,21 +354,44 @@ func joinCells(a, b cell) (cell, bool) {
 type state map[string]cell
 
 // joinStates merges incoming into current and reports whether anything
-// grew. When nothing did, current itself is returned.
+// changed. When nothing did, current itself is returned. Taint is united;
+// guards are intersected, as a check must have passed on every path.
 func joinStates(current, incoming state) (state, bool) {
 	var merged state
-	for key, in := range incoming {
-		out, grew := joinCells(current[key], in)
-		if !grew {
-			continue
-		}
+	own := func() {
 		if merged == nil {
 			merged = make(state, len(current)+len(incoming))
 			for k, v := range current {
 				merged[k] = v
 			}
 		}
+	}
+	for key, in := range incoming {
+		if isGuardKey(key) {
+			continue
+		}
+		out, grew := joinCells(current[key], in)
+		if !grew {
+			continue
+		}
+		own()
 		merged[key] = out
+	}
+	for key, cur := range current {
+		if !isGuardKey(key) {
+			continue
+		}
+		has := guardKinds(cur)
+		shared := has & guardKinds(incoming[key])
+		if shared == has {
+			continue
+		}
+		own()
+		if shared == 0 {
+			delete(merged, key)
+		} else {
+			merged[key] = guardCell(shared)
+		}
 	}
 	if merged == nil {
 		return current, false
