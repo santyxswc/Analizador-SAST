@@ -47,7 +47,11 @@ func (l *lowerer) expr(n *ts.Node) ir.Value {
 		l.strayErrors(n)
 	}()
 	if l.depth > maxLowerDepth {
+		l.tooDeep = true
 		return l.opaque(n)
+	}
+	if l.halted() {
+		return ir.Null
 	}
 	span := l.span(n)
 

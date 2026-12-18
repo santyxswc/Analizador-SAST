@@ -125,6 +125,14 @@ type lowerer struct {
 	class  *classCtx
 	depth  int
 
+	// stop is asked now and then whether to give up: the scan was
+	// cancelled or the file used up its time. Once it says so, stopped is
+	// set and the rest of the tree is skipped; the result is thrown away.
+	stop    func() bool
+	ticks   int
+	stopped bool
+	tooDeep bool // some code is nested past maxLowerDepth and was not lowered
+
 	namespace string
 	useClass  map[string]string // lower-case alias -> resolved name
 	useFunc   map[string]string
@@ -306,12 +314,25 @@ func (l *lowerer) opaque(n *ts.Node) ir.Value {
 	return l.emitTemp(ir.Instr{Op: ir.OpOpaque, Name: l.kind(n), Args: args, Span: l.span(n)})
 }
 
+// halted reports whether lowering was told to give up. It asks every few
+// hundred nodes, since the answer needs the clock.
+func (l *lowerer) halted() bool {
+	if l.stopped || l.stop == nil {
+		return l.stopped
+	}
+	if l.ticks++; l.ticks&0xFF == 0 && l.stop() {
+		l.stopped = true
+	}
+	return l.stopped
+}
+
 // operandsOf lowers the expressions found under n, looking through nodes
 // that are not expressions themselves.
 func (l *lowerer) operandsOf(n *ts.Node, args []ir.Value) []ir.Value {
 	l.depth++
 	defer func() { l.depth-- }()
 	if l.depth > maxLowerDepth {
+		l.tooDeep = true
 		return args
 	}
 	for _, k := range l.kids(n) {

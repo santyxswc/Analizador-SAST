@@ -64,7 +64,7 @@ func analyze(t testing.TB, sources ...string) []domain.Finding {
 		}
 		files = append(files, res.IR)
 	}
-	findings, stats := taint.Analyze(model, files)
+	findings, stats := taint.Analyze(context.Background(), model, files)
 	if stats.NotSolved != 0 || stats.NotSettled != 0 {
 		t.Fatalf("the analysis did not converge: %+v", stats)
 	}

@@ -39,7 +39,23 @@ type Sources struct {
 
 var _ app.Sources = Sources{}
 
-// List returns the .php files under root, or root itself when it is a file,
+// Extensions are the file name endings taken as PHP code, in lower case.
+// Web servers are commonly set up to run all of them, and include runs a
+// file whatever its name.
+var Extensions = []string{".php", ".phtml", ".inc", ".php3", ".php4", ".php5", ".php7"}
+
+// isPHP reports whether a file name has one of the Extensions.
+func isPHP(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	for _, e := range Extensions {
+		if ext == e {
+			return true
+		}
+	}
+	return false
+}
+
+// List returns the PHP files under root, or root itself when it is a file,
 // in lexical order.
 func (s Sources) List(ctx context.Context, root string) ([]string, []app.Skipped, error) {
 	info, err := os.Lstat(root)
@@ -77,16 +93,25 @@ func (s Sources) List(ctx context.Context, root string) ([]string, []app.Skipped
 		}
 		if d.IsDir() {
 			if path != root && skip[d.Name()] {
+				// Version control data is not code; third-party code is,
+				// and the report should say that nobody looked at it.
+				if d.Name() != ".git" {
+					skipped = append(skipped, app.Skipped{Path: filepath.ToSlash(path), Reason: "directory left out of the scan", Excluded: true})
+				}
 				return iofs.SkipDir
 			}
 			return nil
 		}
 		// WalkDir does not follow symbolic links; Type() reports them, and
-		// they are ignored so a link cannot pull in files from outside root.
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		if strings.EqualFold(filepath.Ext(d.Name()), ".php") {
+		// they are not read, so a link cannot pull in files from outside
+		// root. They are listed as skipped: PHP would follow them.
+		switch {
+		case d.Type()&iofs.ModeSymlink != 0:
+			skipped = append(skipped, app.Skipped{Path: filepath.ToSlash(path), Reason: "symbolic link, not followed"})
+		case !isPHP(d.Name()):
+		case !d.Type().IsRegular():
+			skipped = append(skipped, app.Skipped{Path: filepath.ToSlash(path), Reason: "not a regular file"})
+		default:
 			files = append(files, path)
 		}
 		return nil

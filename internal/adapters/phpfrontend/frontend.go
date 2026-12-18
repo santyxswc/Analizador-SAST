@@ -148,14 +148,27 @@ func (w *worker) Analyze(ctx context.Context, path string, src []byte) (app.File
 	file := &ir.File{Path: path, Lines: countLines(src)}
 	file.ErrorNodes, file.MissingNodes = countErrors(tree.RootNode())
 	lw := lowerer{fe: w.frontend, src: src, pos: positioner{src: src}, file: file}
+	// The budget of the file covers lowering too: the tree of a file made
+	// to be slow is large, and walking it is the longer half of the work.
+	lw.stop = func() bool { return ctx.Err() != nil || time.Now().After(deadline) }
 	lw.lowerFile(tree.RootNode())
+	if lw.stopped {
+		if err := ctx.Err(); err != nil {
+			return app.FileResult{}, err
+		}
+		return app.FileResult{}, fmt.Errorf("parsing and lowering took longer than %s", w.frontend.parseBudget)
+	}
 
-	return app.FileResult{
+	res := app.FileResult{
 		IR:           file,
 		Lines:        file.Lines,
 		ErrorNodes:   file.ErrorNodes,
 		MissingNodes: file.MissingNodes,
-	}, nil
+	}
+	if lw.tooDeep {
+		res.Partial = fmt.Sprintf("code nested deeper than %d levels was not analyzed", maxLowerDepth)
+	}
+	return res, nil
 }
 
 // countErrors returns how many subtrees the parser could not understand

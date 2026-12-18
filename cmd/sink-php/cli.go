@@ -261,15 +261,16 @@ func lowerFile(ctx context.Context, path string) (*ir.File, error) {
 
 func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 	var (
-		format   string
-		output   string
-		stats    bool
-		workers  int
-		ruleDirs []string
-		baseline string
-		cpuProf  string
-		memProf  string
-		failOn   string
+		format     string
+		output     string
+		stats      bool
+		workers    int
+		ruleDirs   []string
+		baseline   string
+		noSuppress bool
+		cpuProf    string
+		memProf    string
+		failOn     string
 	)
 	cmd := &cobra.Command{
 		Use:   "scan <path>",
@@ -317,7 +318,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 					return err
 				}
 			}
-			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: workers, Model: model, Baseline: known}
+			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: workers, Model: model, Baseline: known, NoSuppressions: noSuppress}
 			result, err := scanner.Scan(cmd.Context(), filepath.Clean(args[0]))
 			if err != nil {
 				return err
@@ -329,6 +330,18 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 			if stats {
 				if err := report.WriteStats(stderr, result.Stats); err != nil {
 					return err
+				}
+			} else {
+				// A scan that could not read something must not look
+				// like a scan that found nothing.
+				n := 0
+				for _, k := range result.Stats.Skipped {
+					if !k.Excluded {
+						n++
+					}
+				}
+				if n > 0 {
+					fmt.Fprintf(stderr, "sink-php: %d paths were skipped or analyzed only in part; run with --stats to list them\n", n)
 				}
 			}
 			if fails(result, threshold) {
@@ -343,6 +356,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringArrayVar(&ruleDirs, "rules", nil, "directory with more rule files, added to the built-in ones (repeatable)")
 	cmd.Flags().StringVar(&failOn, "fail-on", "any", "exit with status 1 only for findings of at least this severity: any, low, medium, high, critical or none")
 	cmd.Flags().StringVar(&baseline, "baseline", "", "SARIF report of an earlier scan: findings it already has are not reported")
+	cmd.Flags().BoolVar(&noSuppress, "no-suppressions", false, "report findings even where a sink-php:ignore comment silences them")
 	cmd.Flags().StringVar(&cpuProf, "cpuprofile", "", "write a CPU profile of the scan to this file")
 	cmd.Flags().StringVar(&memProf, "memprofile", "", "write a heap profile to this file when the scan ends")
 	// The profiles are for working on the tool, not for using it.
@@ -355,6 +369,12 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 func writeReport(reporter app.Reporter, result app.Result, output string, stdout io.Writer) error {
 	if output == "" {
 		return reporter.Report(stdout, result)
+	}
+	// The report is often written inside the tree that was scanned, which
+	// somebody else may have prepared: a symbolic link left at the output
+	// path would make the tool overwrite the file it points to.
+	if info, err := os.Lstat(output); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symbolic link: the report is not written through it", output)
 	}
 	f, err := os.Create(output) // #nosec G304 -- the output path is chosen by the user on the command line
 	if err != nil {

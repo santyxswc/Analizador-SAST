@@ -58,14 +58,19 @@ type FileResult struct {
 	Findings     []domain.Finding
 	IR           *ir.File // the lowered file; nil when the frontend does not lower
 	Lines        int
-	ErrorNodes   int // subtrees the parser could not understand
-	MissingNodes int // tokens the parser had to invent to recover
+	ErrorNodes   int    // subtrees the parser could not understand
+	MissingNodes int    // tokens the parser had to invent to recover
+	Partial      string // why part of the file was left out of the analysis; empty when all of it was read
 }
 
 // Skipped records a file or directory that was not analyzed, and why.
 type Skipped struct {
 	Path   string
 	Reason string
+
+	// Excluded marks what was left out on purpose: the directories of
+	// third-party code. The rest was meant to be analyzed and was not.
+	Excluded bool
 }
 
 // Stats summarizes how much was scanned and how well it parsed.
@@ -106,6 +111,11 @@ type Scanner struct {
 	// Baseline holds the fingerprints of findings that are already known.
 	// They are counted and left out of the result.
 	Baseline map[string]bool
+
+	// NoSuppressions reports the findings that a sink-php:ignore comment
+	// would silence. A scan of somebody else's change uses it: the author
+	// of the change is the one who writes the comments.
+	NoSuppressions bool
 }
 
 // Scan analyzes every PHP file under root. Problems with single files are
@@ -215,6 +225,9 @@ feed:
 		if o.res.ErrorNodes+o.res.MissingNodes > 0 {
 			result.Stats.FilesWithSyntaxErrors++
 		}
+		if o.res.Partial != "" {
+			result.Stats.Skipped = append(result.Stats.Skipped, Skipped{Path: filepath.ToSlash(files[i]), Reason: o.res.Partial})
+		}
 		result.Findings = append(result.Findings, o.res.Findings...)
 		if o.res.IR != nil {
 			program = append(program, o.res.IR)
@@ -225,7 +238,10 @@ feed:
 		// The taint analysis sees the whole program at once: data that
 		// enters in one file may reach a sink in another.
 		result.Rules = s.Model.Rules
-		found, stats := taint.Analyze(s.Model, program)
+		found, stats := taint.Analyze(ctx, s.Model, program)
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		found = s.finish(found, &result.Stats)
 		result.Findings = append(result.Findings, found...)
 		result.Stats.Taint = stats
@@ -315,11 +331,11 @@ func (s Scanner) finish(findings []domain.Finding, stats *Stats) []domain.Findin
 			f.Fingerprint = fmt.Sprintf("%s-%d", f.Fingerprint, n)
 		}
 
-		if silenced(line, f.RuleID, false) {
+		if !s.NoSuppressions && silenced(line, f.RuleID, false) {
 			stats.Suppressed++
 			continue
 		}
-		if above, ok := lineAt(domain.Location{Path: f.Location.Path, Start: domain.Position{Line: f.Location.Start.Line - 1}}); ok && silenced(above, f.RuleID, true) {
+		if above, ok := lineAt(domain.Location{Path: f.Location.Path, Start: domain.Position{Line: f.Location.Start.Line - 1}}); ok && !s.NoSuppressions && silenced(above, f.RuleID, true) {
 			stats.Suppressed++
 			continue
 		}

@@ -47,7 +47,11 @@ func (l *lowerer) stmt(n *ts.Node) {
 		l.strayErrors(n)
 	}()
 	if l.depth > maxLowerDepth {
+		l.tooDeep = true
 		l.opaque(n)
+		return
+	}
+	if l.halted() {
 		return
 	}
 

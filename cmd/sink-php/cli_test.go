@@ -360,6 +360,87 @@ func TestFailOn(t *testing.T) {
 	}
 }
 
+// TestHardening covers what the tool does with a tree prepared by somebody
+// else: a report path that is a link, files it cannot read, and comments
+// that silence findings.
+func TestHardening(t *testing.T) {
+	dir := t.TempDir()
+	page := filepath.Join(dir, "page.php")
+	if err := os.WriteFile(page, []byte("<?php\necho $_GET['a']; // sink-php:ignore\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("the report is not written through a link", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "target.txt")
+		if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(t.TempDir(), "out.sarif")
+		if err := os.Symlink(target, out); err != nil {
+			t.Skipf("symbolic links unavailable: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := run(context.Background(), []string{"scan", "--format", "sarif", "-o", out, page}, &stdout, &stderr); code != 2 {
+			t.Errorf("exit code %d, want 2; stderr: %s", code, stderr.String())
+		}
+		if got, _ := os.ReadFile(target); string(got) != "keep" {
+			t.Errorf("the target of the link was overwritten: %q", got)
+		}
+	})
+
+	t.Run("suppressions can be turned off", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := run(context.Background(), []string{"scan", page}, &stdout, &stderr); code != 0 {
+			t.Errorf("with the comment: exit code %d, want 0\n%s", code, stdout.String())
+		}
+		stdout.Reset()
+		if code := run(context.Background(), []string{"scan", "--no-suppressions", page}, &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), "php/reflected-xss") {
+			t.Errorf("with --no-suppressions: exit code %d, want 1 and the finding\n%s", code, stdout.String())
+		}
+	})
+
+	t.Run("what was not read is said", func(t *testing.T) {
+		tree := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tree, "ok.php"), []byte("<?php\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(page, filepath.Join(tree, "link.php")); err != nil {
+			t.Skipf("symbolic links unavailable: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(tree, "vendor"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := run(context.Background(), []string{"scan", tree}, &stdout, &stderr); code != 0 {
+			t.Errorf("exit code %d, want 0", code)
+		}
+		// The link is an omission; the vendor directory is a choice.
+		if !strings.Contains(stderr.String(), "1 paths were skipped") {
+			t.Errorf("no warning about the link on standard error: %q", stderr.String())
+		}
+		stderr.Reset()
+		run(context.Background(), []string{"scan", "--stats", tree}, &stdout, &stderr)
+		for _, want := range []string{"link.php: symbolic link, not followed", "vendor: directory left out of the scan"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("--stats does not list %q:\n%s", want, stderr.String())
+			}
+		}
+	})
+
+	t.Run("code nested too deep is said", func(t *testing.T) {
+		deep := filepath.Join(t.TempDir(), "deep.php")
+		src := "<?php\n" + strings.Repeat("if ($a) {", 600) + "echo $_GET['a'];" + strings.Repeat("}", 600) + "\n"
+		if err := os.WriteFile(deep, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		run(context.Background(), []string{"scan", "--stats", deep}, &stdout, &stderr)
+		if !strings.Contains(stderr.String(), "nested deeper than") {
+			t.Errorf("--stats does not say that part of the file was left out:\n%s", stderr.String())
+		}
+	})
+}
+
 // BenchmarkScan measures a whole scan: reading, parsing, lowering and the
 // taint analysis. It scans the test cases, or the directory named by
 // SINKPHP_CORPUS when a larger program is at hand:
