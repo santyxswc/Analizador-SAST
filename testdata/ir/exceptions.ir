@@ -1,0 +1,109 @@
+# 0 func {main}():
+b0:
+  return
+
+# 1 func simple():
+b0:
+  jump b1
+b1: (on throw: b4 b6)
+  jump b2
+b2: (on throw: b4 b6)
+  t0 = call risky()
+  $a = t0
+  jump b3
+b3: (on throw: b4 b6)
+  echo($a)
+  jump b8
+b4:
+  $e = catch RuntimeException|LogicException
+  jump b5
+b5:
+  t1 = call $e->getMessage()
+  echo(t1)
+  jump b8
+b6:
+  catch Exception
+  jump b7
+b7:
+  echo("other")
+  jump b8
+b8:
+  echo("after")
+  return
+
+# 2 func withFinally($x):
+b0:
+  jump b1
+b1: (on throw: b7)
+  jump b2
+b2: (on throw: b7)
+  branch $x -> b3, b4
+b3: (on throw: b7)
+  t0 = call compute($x)
+  t1 = call cleanup()
+  return t0
+b4: (on throw: b7)
+  t2 = call work()
+  jump b5
+b5:
+  t3 = call cleanup()
+  jump b6
+b6:
+  return null
+b7:
+  t4 = call cleanup()
+  rethrow
+
+# 3 func loopAndFinally($items):
+b0:
+  jump b1
+b1:
+  t0 = iter valid($items)
+  branch t0 -> b2, b11
+b2:
+  $item = iter value($items)
+  jump b3
+b3: (on throw: b8 b10)
+  jump b4
+b4: (on throw: b8 b10)
+  branch $item -> b5, b6
+b5: (on throw: b8 b10)
+  t1 = call release($item)
+  jump b11
+b6: (on throw: b8 b10)
+  t2 = call handle($item)
+  jump b7
+b7:
+  t4 = call release($item)
+  jump b1
+b8: (on throw: b10)
+  $e = catch Exception
+  jump b9
+b9: (on throw: b10)
+  t3 = call release($item)
+  jump b1
+b10:
+  t5 = call release($item)
+  rethrow
+b11:
+  return
+
+# 4 func throwing($x):
+b0:
+  t0 = isset($x)
+  branch t0 -> b1, b5
+b1:
+  m0 = $x
+  jump b2
+b2:
+  $y = m0
+  branch $y -> b3, b4
+b3:
+  return $y
+b4:
+  t2 = concat("bad: ", $y)
+  t3 = new RuntimeException(t2)
+  throw t3
+b5:
+  t1 = new InvalidArgumentException("missing")
+  throw t1

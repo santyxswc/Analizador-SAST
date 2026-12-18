@@ -171,6 +171,10 @@ func FuzzAnalyze(f *testing.F) {
 		"<?php function broken( { echo $_GET['q'];",
 		"<?php echo $_GET['\xff\xfe'];",
 		`<?php echo $x ? $_GET['a'] : ($_GET['b'] ?: $_GET['c']);`,
+		"<?php try { foreach ($a as $k => [$x, $y]) { if ($x) continue; return f($y); } } catch (E $e) { } finally { g(); }",
+		"<?php $f = fn($x) => $x . $y; $g = function () use (&$z) { yield $z; }; class C { function m() { return static::$p[1] ?? new self; } }",
+		"<?php switch ($a) { case 1: $b .= \"x{$c['k']}\"; default: goto end; } end: $r = match($a) { 1, 2 => $b, default => throw new E };",
+		"<?php namespace A; use B\\{C, function d}; [$a, [$b]] = $c; $$n = &$o->p; `ls $x`; echo <<<T\n $v {$w->q()}\nT;\n",
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))
@@ -181,6 +185,7 @@ func FuzzAnalyze(f *testing.F) {
 		if err != nil {
 			return
 		}
+		verify(t, res.IR)
 		lines := countLines(src)
 		for _, finding := range res.Findings {
 			start, end := finding.Location.Start, finding.Location.End

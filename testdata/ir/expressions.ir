@@ -1,0 +1,110 @@
+# 0 func {main}():
+b0:
+  $name = "O'Brien \\ x"
+  t0 = concat("Hello ", $name, ", ", $user["first"], " ", $user["last"], " ", $obj->prop, " ", $obj->prop, " A\n")
+  $greeting = t0
+  t1 = concat("SELECT * FROM t WHERE a = ", $a, " AND b = ", $b, " LIMIT 1")
+  $sql = t1
+  t2 = call $order->total()
+  t3 = concat("Dear ", $name, ",\ntotal: ", t2)
+  $doc = t3
+  $raw = "no $interpolation here"
+  t4 = concat("ls -l ", $dir)
+  t5 = shell_exec(t4)
+  $out = t5
+  $n = 1
+  t6 = $n + 2
+  $n = t6
+  t7 = concat($s, "more")
+  $s = t7
+  t8 = $n
+  t9 = $n + 1
+  $n = t9
+  t10 = $n - 1
+  $n = t10
+  $m = t10
+  t11 = $n
+  t12 = $n + 1
+  $n = t12
+  $old = t11
+  t13 = isset($z)
+  branch t13 -> b2, b1
+b1:
+  $z = "default"
+  jump b2
+b2:
+  $first = $list[0]
+  $third = $list[2]
+  $id = $record["id"]
+  $tag0 = $record["tags"][0]
+  $p = $pair[0]
+  $q = $pair[1][0]
+  branch $cond -> b3, b4
+b3:
+  m0 = "yes"
+  jump b5
+b4:
+  m0 = "no"
+  jump b5
+b5:
+  $t = m0
+  branch $maybe -> b6, b7
+b6:
+  m1 = $maybe
+  jump b8
+b7:
+  m1 = "fallback"
+  jump b8
+b8:
+  $u = m1
+  t14 = isset($input["k"])
+  branch t14 -> b9, b10
+b9:
+  m2 = $input["k"]
+  jump b14
+b10:
+  t15 = isset($default)
+  branch t15 -> b11, b12
+b11:
+  m3 = $default
+  jump b13
+b12:
+  m3 = "none"
+  jump b13
+b13:
+  m2 = m3
+  jump b14
+b14:
+  $v = m2
+  branch $a -> b15, b16
+b15:
+  branch $b -> b18, b16
+b16:
+  branch $c -> b17, b18
+b17:
+  m4 = false
+  jump b19
+b18:
+  m4 = true
+  jump b19
+b19:
+  $w = m4
+  t16 = (int) $input["n"]
+  $i = t16
+  t17 = $obj instanceof Foo
+  $is = t17
+  t18 = clone($obj)
+  $copy = t18
+  t19 = print("x")
+  $printed = t19
+  t20 = $a <=> $b
+  $cmp = t20
+  t21 = - $n
+  $neg = t21
+  t22 = call strtoupper($text)
+  $up = t22
+  t23 = include("config.php")
+  $inc = t23
+  t24 = concat(__DIR__, "/bootstrap.php")
+  t25 = require_once(t24)
+  return
