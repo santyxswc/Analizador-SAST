@@ -165,3 +165,26 @@ func TestScanEmptyProject(t *testing.T) {
 		t.Errorf("unexpected result for an empty project: %+v", got)
 	}
 }
+
+func TestSilenced(t *testing.T) {
+	tests := []struct {
+		line string
+		rule string
+		want bool
+	}{
+		{"mysqli_query($db, $sql); // sink-php:ignore", "php/sql-injection", true},
+		{"// sink-php:ignore php/sql-injection -- table name from a constant list", "php/sql-injection", true},
+		{"// sink-php:ignore php/sql-injection", "php/reflected-xss", false},
+		{"# sink-php:ignore php/reflected-xss, php/sql-injection", "php/sql-injection", true},
+		{"/* sink-php:ignore php/reflected-xss */ echo $x;", "php/reflected-xss", true},
+		{"<?php /* sink-php:ignore */ ?><p><?= $x ?></p>", "php/reflected-xss", true},
+		{"<!-- sink-php:ignore php/reflected-xss -- escaped upstream -->", "php/reflected-xss", true},
+		{"echo $x; // sink-php ignore", "php/reflected-xss", false},
+		{"echo $x;", "php/reflected-xss", false},
+	}
+	for _, tt := range tests {
+		if got := app.Silenced(tt.line, tt.rule); got != tt.want {
+			t.Errorf("Silenced(%q, %q) = %v, want %v", tt.line, tt.rule, got, tt.want)
+		}
+	}
+}

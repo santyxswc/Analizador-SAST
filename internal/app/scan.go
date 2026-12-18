@@ -78,6 +78,7 @@ type Stats struct {
 	FunctionsWithOpaque   int // of those, how many contain a construct the frontend does not model
 	OpaqueInstructions    int
 	Taint                 taint.Stats // work done by the taint analysis
+	Suppressed            int         // findings silenced by a comment in the source
 	Skipped               []Skipped
 }
 
@@ -218,7 +219,7 @@ feed:
 		// enters in one file may reach a sink in another.
 		result.Rules = s.Model.Rules
 		found, stats := taint.Analyze(s.Model, program)
-		s.addSnippets(found)
+		found, result.Stats.Suppressed = s.finish(found)
 		result.Findings = append(result.Findings, found...)
 		result.Stats.Taint = stats
 	}
@@ -245,26 +246,67 @@ feed:
 // maxSnippetBytes bounds the source line shown with a finding.
 const maxSnippetBytes = 200
 
-// addSnippets fills in the source line of every finding. Files are read
-// again here, and only the ones with findings: keeping every source in
-// memory during the analysis would cost more than these few reads.
-func (s Scanner) addSnippets(findings []domain.Finding) {
+// SuppressMarker is the text that silences findings when it appears in a
+// comment on the line of a finding or on the line above it:
+//
+//	// sink-php:ignore php/sql-injection -- the table name comes from a constant list
+//
+// It may be followed by rule ids, separated by spaces or commas; without
+// any, it silences every rule. Text after "--" is the reason and is not
+// read.
+const SuppressMarker = "sink-php:ignore"
+
+// finish fills in the source line of every finding and drops the findings
+// that the source silences. Files are read again here, and only the ones
+// with findings: keeping every source in memory during the analysis would
+// cost more than these few reads.
+func (s Scanner) finish(findings []domain.Finding) (kept []domain.Finding, suppressed int) {
 	var path string
 	var lines []string
-	for i := range findings {
-		f := &findings[i]
+	for _, f := range findings {
 		if f.Location.Path != path {
 			path, lines = f.Location.Path, nil
 			if src, err := s.Sources.Read(filepath.FromSlash(path)); err == nil {
 				lines = strings.Split(string(src), "\n")
 			}
 		}
-		if n := f.Location.Start.Line; n >= 1 && n <= len(lines) {
-			line := strings.TrimSpace(lines[n-1])
-			if len(line) > maxSnippetBytes {
-				line = line[:maxSnippetBytes]
-			}
-			f.Snippet = strings.ToValidUTF8(line, "\uFFFD")
+		n := f.Location.Start.Line
+		if n < 1 || n > len(lines) {
+			kept = append(kept, f)
+			continue
+		}
+		if silenced(lines[n-1], f.RuleID) || (n >= 2 && silenced(lines[n-2], f.RuleID)) {
+			suppressed++
+			continue
+		}
+		line := strings.TrimSpace(lines[n-1])
+		if len(line) > maxSnippetBytes {
+			line = line[:maxSnippetBytes]
+		}
+		f.Snippet = strings.ToValidUTF8(line, "\uFFFD")
+		kept = append(kept, f)
+	}
+	return kept, suppressed
+}
+
+// silenced reports whether a source line carries a marker that covers the
+// rule.
+func silenced(line, rule string) bool {
+	_, rest, found := strings.Cut(line, SuppressMarker)
+	if !found {
+		return false
+	}
+	rest, _, _ = strings.Cut(rest, "--")
+	rest, _, _ = strings.Cut(rest, "*/")
+	rest, _, _ = strings.Cut(rest, "?>")
+	ids := strings.FieldsFunc(rest, func(r rune) bool { return r == ' ' || r == ',' || r == '\t' || r == '\r' })
+	if len(ids) == 0 {
+		return true
+	}
+	for _, id := range ids {
+		if id == rule {
+			return true
 		}
 	}
+	return false
 }

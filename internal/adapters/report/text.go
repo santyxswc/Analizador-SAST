@@ -66,6 +66,7 @@ func WriteStats(w io.Writer, s app.Stats) error {
 		fmt.Fprintf(out, "  calls resolved:         %d\n", s.Taint.SummaryHits)
 		fmt.Fprintf(out, "  not converged:          %d\n", s.Taint.NotSolved+s.Taint.NotSettled)
 	}
+	fmt.Fprintf(out, "findings suppressed:      %d\n", s.Suppressed)
 	fmt.Fprintf(out, "skipped:                  %d\n", len(s.Skipped))
 	for _, k := range s.Skipped {
 		fmt.Fprintf(out, "  %s: %s\n", printable(k.Path), printable(k.Reason))
