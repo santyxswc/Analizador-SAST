@@ -82,7 +82,12 @@ jobs:
           ./sink-php scan --format sarif -o results.sarif --stats testdata/cases || status=$?
           # 1 means findings were reported, which is what the test cases are for.
           if [ "$status" -gt 1 ]; then exit "$status"; fi
+      # The test cases are vulnerable on purpose. Their findings are shown in
+      # the Security tab of the default branch as a demonstration; uploaded
+      # from a pull request they would be reported as new alerts of the
+      # change and fail its check.
       - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: github.event_name == 'push'
         with:
           sarif_file: results.sarif
           category: sink-php
