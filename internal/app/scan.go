@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"github.com/santyxswc/sink-php/internal/domain"
+	"github.com/santyxswc/sink-php/internal/ir"
 )
 
 // Sources lists and reads the files of a project.
@@ -52,6 +53,7 @@ type Reporter interface {
 // FileResult is what a worker learned from one file.
 type FileResult struct {
 	Findings     []domain.Finding
+	IR           *ir.File // the lowered file; nil when the frontend does not lower
 	Lines        int
 	ErrorNodes   int // subtrees the parser could not understand
 	MissingNodes int // tokens the parser had to invent to recover
@@ -71,6 +73,9 @@ type Stats struct {
 	FilesWithSyntaxErrors int
 	ErrorNodes            int
 	MissingNodes          int
+	Functions             int // functions, methods, closures and top-level scripts lowered
+	FunctionsWithOpaque   int // of those, how many contain a construct the frontend does not model
+	OpaqueInstructions    int
 	Skipped               []Skipped
 }
 
@@ -102,9 +107,12 @@ func (s Scanner) Scan(ctx context.Context, root string) (Result, error) {
 	workers = min(workers, max(len(files), 1))
 
 	type outcome struct {
-		res     FileResult
-		bytes   int64
-		skipped string
+		res        FileResult
+		bytes      int64
+		skipped    string
+		functions  int
+		withOpaque int
+		opaque     int
 	}
 	outcomes := make([]outcome, len(files))
 	jobs := make(chan int)
@@ -133,6 +141,19 @@ func (s Scanner) Scan(ctx context.Context, root string) (Result, error) {
 				if err != nil {
 					outcomes[i].skipped = err.Error()
 					continue
+				}
+				if res.IR != nil {
+					for _, fn := range res.IR.Functions {
+						if fn.Abstract {
+							continue
+						}
+						outcomes[i].functions++
+						if fn.Opaque > 0 {
+							outcomes[i].withOpaque++
+							outcomes[i].opaque += fn.Opaque
+						}
+					}
+					res.IR = nil // only the counts are needed so far; keep memory flat
 				}
 				outcomes[i].res = res
 				outcomes[i].bytes = int64(len(src))
@@ -170,6 +191,9 @@ feed:
 		result.Stats.Lines += o.res.Lines
 		result.Stats.ErrorNodes += o.res.ErrorNodes
 		result.Stats.MissingNodes += o.res.MissingNodes
+		result.Stats.Functions += o.functions
+		result.Stats.FunctionsWithOpaque += o.withOpaque
+		result.Stats.OpaqueInstructions += o.opaque
 		if o.res.ErrorNodes+o.res.MissingNodes > 0 {
 			result.Stats.FilesWithSyntaxErrors++
 		}

@@ -180,3 +180,32 @@ func TestOutputIsByteIdenticalAcrossRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestDumpCommands(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "page.php")
+	if err := os.WriteFile(source, []byte("<?php\nif ($a) { echo $_GET['q']; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, stderr := runCLI(t, "dump", "ir", source)
+	if code != exitClean {
+		t.Fatalf("dump ir: exit code %d (stderr: %s)", code, stderr)
+	}
+	for _, want := range []string{"func {main}():", "branch $a -> b1, b2", `echo($_GET["q"])`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dump ir lacks %q:\n%s", want, out)
+		}
+	}
+
+	code, out, stderr = runCLI(t, "dump", "cfg", source)
+	if code != exitClean {
+		t.Fatalf("dump cfg: exit code %d (stderr: %s)", code, stderr)
+	}
+	if !strings.HasPrefix(out, "digraph cfg {") || !strings.Contains(out, "f0_b0 -> f0_b1") {
+		t.Errorf("dump cfg is not a graph:\n%s", out)
+	}
+
+	if code, _, _ := runCLI(t, "dump", "ir", filepath.Join(t.TempDir(), "nope.php")); code != exitError {
+		t.Errorf("dump of a missing file: exit code %d, want %d", code, exitError)
+	}
+}

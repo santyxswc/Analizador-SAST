@@ -50,6 +50,12 @@ func WriteStats(w io.Writer, s app.Stats) error {
 	fmt.Fprintf(out, "files with syntax errors: %d\n", s.FilesWithSyntaxErrors)
 	fmt.Fprintf(out, "ERROR nodes:              %d\n", s.ErrorNodes)
 	fmt.Fprintf(out, "MISSING nodes:            %d\n", s.MissingNodes)
+	fmt.Fprintf(out, "functions lowered:        %d\n", s.Functions)
+	if s.Functions > 0 {
+		clean := s.Functions - s.FunctionsWithOpaque
+		fmt.Fprintf(out, "  fully modelled:         %d (%.1f%%)\n", clean, 100*float64(clean)/float64(s.Functions))
+		fmt.Fprintf(out, "  opaque instructions:    %d\n", s.OpaqueInstructions)
+	}
 	fmt.Fprintf(out, "skipped:                  %d\n", len(s.Skipped))
 	for _, k := range s.Skipped {
 		fmt.Fprintf(out, "  %s: %s\n", printable(k.Path), printable(k.Reason))

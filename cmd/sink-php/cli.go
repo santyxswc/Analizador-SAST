@@ -23,6 +23,7 @@ import (
 	"github.com/santyxswc/sink-php/internal/adapters/phpfrontend"
 	"github.com/santyxswc/sink-php/internal/adapters/report"
 	"github.com/santyxswc/sink-php/internal/app"
+	"github.com/santyxswc/sink-php/internal/ir"
 )
 
 // Exit codes of the command. They are part of its contract with CI.
@@ -77,7 +78,65 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	root.SetErr(stderr)
 	root.SetVersionTemplate("sink-php {{.Version}}\n")
 	root.AddCommand(newScanCommand(stdout, stderr))
+	root.AddCommand(newDumpCommand(stdout))
 	return root
+}
+
+// newDumpCommand builds "dump ir" and "dump cfg", which print the
+// intermediate representation of one file for inspection and debugging.
+func newDumpCommand(stdout io.Writer) *cobra.Command {
+	dump := &cobra.Command{
+		Use:   "dump",
+		Short: "Print the intermediate representation of a PHP file",
+	}
+	sub := func(use, short string, write func(file *ir.File, w io.Writer) error) *cobra.Command {
+		return &cobra.Command{
+			Use:   use + " <file>",
+			Short: short,
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				file, err := lowerFile(cmd.Context(), args[0])
+				if err != nil {
+					return err
+				}
+				for _, fn := range file.Functions {
+					if err := fn.Verify(); err != nil {
+						return fmt.Errorf("the lowered code breaks an invariant, please report it: %w", err)
+					}
+				}
+				return write(file, stdout)
+			},
+		}
+	}
+	dump.AddCommand(
+		sub("ir", "Print every function as three-address code in basic blocks",
+			func(file *ir.File, w io.Writer) error { return file.WriteText(w) }),
+		sub("cfg", "Print the control-flow graphs in Graphviz format (pipe to: dot -Tsvg)",
+			func(file *ir.File, w io.Writer) error { return file.WriteDOT(w) }),
+	)
+	return dump
+}
+
+// lowerFile reads one file and lowers it to the IR.
+func lowerFile(ctx context.Context, path string) (*ir.File, error) {
+	src, err := (fs.Sources{}).Read(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	frontend, err := phpfrontend.New()
+	if err != nil {
+		return nil, err
+	}
+	worker, err := frontend.NewWorker()
+	if err != nil {
+		return nil, err
+	}
+	defer worker.Close()
+	result, err := worker.Analyze(ctx, filepath.ToSlash(path), src)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return result.IR, nil
 }
 
 func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
