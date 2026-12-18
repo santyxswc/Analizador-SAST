@@ -1,0 +1,285 @@
+/*
+ * @file quote.go
+ * @brief Tells whether a value escaped for a quoted literal ends up inside quotes. mysqli_real_escape_string makes a
+ * value safe between quotes and nowhere else: "WHERE id = $id" is still an injection.
+ * @author Santiago Caicedo
+ */
+
+package taint
+
+import "github.com/santyxswc/sink-php/internal/ir"
+
+// A kind has three bits in an item. The first is the kind itself: the data
+// is dangerous wherever it goes. The second says that the data was escaped
+// for a quoted literal and that nothing was seen yet of where it is put.
+// The third says that the escaped data was put outside quotes, where the
+// escaping does not help: at a sink it counts like the kind itself.
+//
+// Escaping moves a kind from the first bit to the second. Building a
+// string moves it on: to the third bit where the value stands outside
+// quotes, and away where it stands inside them.
+const (
+	escapedShift = MaxKinds
+	bareShift    = 2 * MaxKinds
+	plainKinds   = Kinds(1)<<MaxKinds - 1
+)
+
+// planes returns the three bits of each of some kinds.
+func planes(k Kinds) Kinds {
+	k &= plainKinds
+	return k | k<<escapedShift | k<<bareShift
+}
+
+// live returns the kinds that count at a sink: the ones never escaped and
+// the ones escaped and then put outside quotes.
+func (k Kinds) live() Kinds { return (k | k>>bareShift) & plainKinds }
+
+// carry returns what becomes of the kinds k of a value handed to a function
+// whose summary says m about the parameter. A parameter starts with the
+// first two bits of every kind, so m tells what the function does to data
+// that was not escaped and to data that was:
+//
+//   - the first bit in m: data that was not escaped comes out as it is;
+//   - the second: escaped data comes out with nothing new known about it,
+//     or the function escapes the data itself;
+//   - the third: the function puts the data outside quotes.
+//
+// A function that wraps its parameter in quotes has the first bit only:
+// escaped data that goes through it is safe for good.
+func carry(k, m Kinds) Kinds {
+	kPlain, kEscaped, kBare := k&plainKinds, k>>escapedShift&plainKinds, k>>bareShift&plainKinds
+	mPlain, mEscaped, mBare := m&plainKinds, m>>escapedShift&plainKinds, m>>bareShift&plainKinds
+
+	plain := kPlain & mPlain
+	escaped := kEscaped&mEscaped | kPlain&mEscaped&^mPlain
+	bare := kPlain&mBare&^mPlain | kEscaped&mBare | kBare&(mEscaped|mBare)
+	return plain | escaped<<escapedShift | bare<<bareShift
+}
+
+// escape returns the fact after a function that escapes for a quoted
+// literal: the kinds it handles are safe inside quotes from here on.
+func (f fact) escape(kinds Kinds) fact {
+	if kinds == 0 || len(f) == 0 {
+		return f
+	}
+	out := make(fact, len(f))
+	for i, it := range f {
+		moved := it.kinds & kinds & plainKinds
+		it.kinds = it.kinds&^moved | moved<<escapedShift
+		out[i] = it
+	}
+	return out
+}
+
+// bare returns the fact of a value that is put outside quotes: escaping
+// did not help. The items it changes get a step that says so.
+func (f fact) bare(path string, span ir.Span) fact {
+	changed := false
+	for _, it := range f {
+		if it.kinds>>escapedShift&plainKinds != 0 {
+			changed = true
+		}
+	}
+	if !changed {
+		return f
+	}
+	out := make(fact, len(f))
+	for i, it := range f {
+		if moved := it.kinds >> escapedShift & plainKinds; moved != 0 {
+			it.kinds = it.kinds&^(moved<<escapedShift) | moved<<bareShift
+			if it.label == labelSource {
+				it.why = it.why.extend(path, span, "placed outside quotes, where the escaping does not protect")
+			}
+		}
+		out[i] = it
+	}
+	return out
+}
+
+// quoted returns the fact of a value that is put between quotes: what was
+// escaped is safe there.
+func (f fact) quoted() fact {
+	changed := false
+	for _, it := range f {
+		if it.kinds&^plainKinds != 0 {
+			changed = true
+		}
+	}
+	if !changed {
+		return f
+	}
+	var out fact
+	for _, it := range f {
+		if it.kinds &= plainKinds; it.kinds != 0 {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// quoteState is where a piece of text leaves its reader: outside quotes or
+// inside a literal.
+type quoteState uint8
+
+const (
+	quoteNone    quoteState = iota // outside quotes
+	quoteSingle                    // inside '...'
+	quoteDouble                    // inside "..."
+	quoteUnknown                   // cannot be told
+)
+
+// scanQuotes follows the quotes of a constant piece of a string. Backticks
+// are not followed: they quote names, and escaping for a literal does not
+// protect a value placed between them.
+func scanQuotes(s quoteState, text string) quoteState {
+	if s == quoteUnknown {
+		return s
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case s != quoteNone && c == '\\':
+			i++ // an escaped character does not end the literal
+		case s == quoteNone && c == '\'':
+			s = quoteSingle
+		case s == quoteNone && c == '"':
+			s = quoteDouble
+		case s == quoteSingle && c == '\'', s == quoteDouble && c == '"':
+			s = quoteNone
+		}
+	}
+	return s
+}
+
+// after returns the state after a value whose own text, read from outside
+// quotes, ends in state end.
+func after(s, end quoteState) quoteState {
+	switch {
+	case end == quoteNone:
+		return s
+	case s == quoteNone:
+		return end
+	case s == end && s != quoteUnknown:
+		return quoteNone // the value closes the literal that was open
+	}
+	return quoteUnknown
+}
+
+// findEnds works out, for the variables and temporaries of the function,
+// the state their text ends in: a query built in pieces may leave a quote
+// open in one statement and close it in another. A variable that is given
+// texts ending in different states is unknown. What the function does not
+// assign, a parameter for one, is taken to be whole: every quote it opens
+// it closes.
+func (a *analysis) findEnds() map[string]quoteState {
+	whole := func(p *ir.Place) bool {
+		return p != nil && len(p.Path) == 0 && (p.Root == ir.RootVar || p.Root == ir.RootTemp || p.Root == ir.RootMerge)
+	}
+	assigned := map[string]bool{}
+	for _, blk := range a.fn.Blocks {
+		for i := range blk.Instrs {
+			if dst := blk.Instrs[i].Dst; whole(dst) {
+				assigned[a.key(*dst)] = true
+			}
+		}
+	}
+	ends := map[string]quoteState{}
+	// endOf returns the state a value ends in, and false while that is
+	// not known yet.
+	endOf := func(v ir.Value) (quoteState, bool) {
+		switch v := v.(type) {
+		case ir.Const:
+			if v.Kind == ir.ConstString {
+				return scanQuotes(quoteNone, v.Text), true
+			}
+		case ir.Place:
+			if whole(&v) {
+				if key := a.key(v); assigned[key] {
+					s, ok := ends[key]
+					return s, ok
+				}
+			}
+		}
+		return quoteNone, true
+	}
+	for range 4 {
+		changed := false
+		for _, blk := range a.fn.Blocks {
+			for i := range blk.Instrs {
+				in := &blk.Instrs[i]
+				if !whole(in.Dst) {
+					continue
+				}
+				s, ok := quoteNone, true
+				switch in.Op {
+				case ir.OpAssign, ir.OpAssignRef:
+					if len(in.Args) > 0 {
+						s, ok = endOf(in.Args[0])
+					}
+				case ir.OpConcat:
+					for _, v := range in.Args {
+						end, known := endOf(v)
+						if !known {
+							ok = false
+							break
+						}
+						s = after(s, end)
+					}
+				}
+				if !ok {
+					continue
+				}
+				key := a.key(*in.Dst)
+				if old, seen := ends[key]; !seen {
+					ends[key], changed = s, true
+				} else if old != s && old != quoteUnknown {
+					ends[key], changed = quoteUnknown, true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return ends
+}
+
+// concat is the transfer of a string being built from its pieces. Each
+// piece that is not constant is read where it stands: outside quotes or
+// inside a literal.
+func (a *analysis) concat(e *env, in *ir.Instr) fact {
+	if !a.eng.quoting {
+		return a.readAll(e, in.Args, in.Span)
+	}
+	if a.u.ends == nil {
+		a.u.ends = a.findEnds()
+	}
+	var out fact
+	s := quoteNone
+	for i, v := range in.Args {
+		if c, ok := v.(ir.Const); ok {
+			if c.Kind == ir.ConstString {
+				s = scanQuotes(s, c.Text)
+			}
+			continue
+		}
+		f := a.read(e, v, in.Span)
+		switch {
+		case i == 0:
+			// Nothing stands before the first piece: it is the text
+			// built so far, or a value whose place is decided by
+			// whoever uses the result.
+		case s == quoteNone:
+			f = f.bare(a.path, in.Span)
+		case s == quoteSingle || s == quoteDouble:
+			f = f.quoted()
+		}
+		out = join(out, f)
+		end := quoteNone
+		if p, ok := v.(ir.Place); ok && len(p.Path) == 0 {
+			end = a.u.ends[a.key(p)] // a variable of another scope is taken to be whole
+		}
+		s = after(s, end)
+	}
+	return out
+}

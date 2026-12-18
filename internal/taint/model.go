@@ -19,10 +19,12 @@ import (
 )
 
 // MaxKinds is the largest number of taint kinds a model may declare.
-const MaxKinds = 32
+const MaxKinds = 16
 
-// Kinds is a set of taint kinds, one bit per kind declared in the model.
-type Kinds uint32
+// Kinds is a set of taint kinds, one bit per kind declared in the model. A
+// model uses the lowest MaxKinds bits; the engine keeps two more bits for
+// each kind above them (see quote.go).
+type Kinds uint64
 
 // Has reports whether the set contains every kind of other.
 func (k Kinds) Has(other Kinds) bool { return k&other == other }
@@ -122,6 +124,11 @@ type Flow struct {
 	From    Position // PosArg, PosAllArgs or PosReceiver
 	To      Position // PosReturn, PosReceiver, or PosArg for an argument the function fills by reference
 	Removes Kinds
+
+	// Quoted are the kinds the function escapes for a quoted literal, as
+	// mysqli_real_escape_string does for SQL: the result is harmless
+	// between quotes and as dangerous as before outside them.
+	Quoted Kinds
 }
 
 // Guard says that a function checks one of its arguments: where the call
@@ -224,9 +231,6 @@ func (m *Model) Kind(name string) (Kinds, bool) {
 
 // AllKinds returns the set of every declared kind.
 func (m *Model) AllKinds() Kinds {
-	if len(m.KindNames) >= MaxKinds {
-		return ^Kinds(0)
-	}
 	return Kinds(1)<<len(m.KindNames) - 1
 }
 
@@ -312,7 +316,7 @@ func (m *Model) Validate() error {
 		if f.To.Kind != PosReturn && f.To.Kind != PosReceiver && f.To.Kind != PosArg || f.To.Index < 0 {
 			return fmt.Errorf("%s: a flow ends at the return value, the receiver or an argument passed by reference", f.ID)
 		}
-		if !all.Has(f.Removes) {
+		if !all.Has(f.Removes) || !all.Has(f.Quoted) {
 			return fmt.Errorf("%s: a flow removes only declared kinds", f.ID)
 		}
 	}

@@ -37,7 +37,8 @@ type analysis struct {
 	fn     *ir.Function
 	path   string
 	all    Kinds
-	copied int // entries of the states copied so far, at joins and at the first write of a block
+	input  Kinds // what an input of the function starts with: every kind, escaped or not (see quote.go)
+	copied int   // entries of the states copied so far, at joins and at the first write of a block
 
 	varTypes  map[string]string // class of the variables that only ever hold one class
 	tempTypes map[int]string    // class of the temporaries assigned by "new"
@@ -67,7 +68,7 @@ type analysis struct {
 // newAnalysis prepares the analysis of a unit.
 func newAnalysis(eng *Engine, u *unit) *analysis {
 	a := &analysis{
-		eng: eng, u: u, fn: u.fn, path: u.file.Path, all: eng.model.AllKinds(),
+		eng: eng, u: u, fn: u.fn, path: u.file.Path, all: eng.model.AllKinds(), input: eng.model.AllKinds() | eng.model.AllKinds()<<escapedShift,
 		tempKeys:  make([]string, u.fn.NumTemps),
 		mergeKeys: make([]string, u.fn.NumMerge),
 		closures:  map[int]state{},
@@ -147,12 +148,12 @@ func (a *analysis) Entry() state {
 		// A closure is summarized over its parameters like any function,
 		// for the calls that are known to reach it.
 		for i, p := range a.fn.Params {
-			st["$"+p.Name] = cell{whole: fact{{label: labelParam + i, kinds: a.all}}}
+			st["$"+p.Name] = cell{whole: fact{{label: labelParam + i, kinds: a.input}}}
 		}
 	case ir.FuncNamed, ir.FuncMethod:
 		entry := a.entryPoint()
 		for i, p := range a.fn.Params {
-			f := fact{{label: labelParam + i, kinds: a.all}}
+			f := fact{{label: labelParam + i, kinds: a.input}}
 			if entry != nil && fromRequest(p) {
 				// The framework fills this parameter from the request.
 				what := "`$" + p.Name + "`"
@@ -163,7 +164,7 @@ func (a *analysis) Entry() state {
 			st["$"+p.Name] = cell{whole: f}
 		}
 		if a.hasThis() {
-			st["$this"] = cell{whole: fact{{label: labelThis, kinds: a.all}}}
+			st["$this"] = cell{whole: fact{{label: labelThis, kinds: a.input}}}
 		}
 	}
 	return st
@@ -601,7 +602,10 @@ func (a *analysis) instr(e *env, in *ir.Instr) {
 	case ir.OpAssign, ir.OpAssignRef:
 		a.assign(e, in)
 
-	case ir.OpConcat, ir.OpOpaque:
+	case ir.OpConcat:
+		a.setDst(e, in, a.concat(e, in))
+
+	case ir.OpOpaque:
 		a.setDst(e, in, a.readAll(e, in.Args, in.Span))
 
 	case ir.OpBinary:
@@ -1051,8 +1055,8 @@ func (a *analysis) hit(span ir.Span, f fact, kind Kinds, desc string) {
 	loc := a.loc(span)
 	last := domain.TraceStep{Location: loc, Message: "reaches " + desc}
 	for _, it := range f {
-		if it.kinds&kind != 0 {
-			a.reach(it, sinkReach{kind: kind, loc: loc, desc: desc, steps: append(traceOf(it.why), last)})
+		if how := it.kinds & planes(kind); how != 0 {
+			a.reach(it, sinkReach{kind: kind, how: how, loc: loc, desc: desc, steps: append(traceOf(it.why), last)})
 		}
 	}
 }
@@ -1063,8 +1067,11 @@ func (a *analysis) hit(span ir.Span, f fact, kind Kinds, desc string) {
 func (a *analysis) reach(it item, r sinkReach) {
 	switch {
 	case it.label == labelSource:
+		// Data that was escaped and never put outside quotes is not a
+		// finding. For an input of the function it is still recorded:
+		// the caller knows whether what it passes was escaped.
 		rule := a.eng.ruleOf(r.kind)
-		if rule < 0 {
+		if rule < 0 || r.how.live() == 0 {
 			return
 		}
 		msg := "Untrusted data reaches " + r.desc
@@ -1086,8 +1093,9 @@ func (a *analysis) reach(it item, r sinkReach) {
 
 // addSink adds a sink to a list unless it is already there.
 func addSink(list []sinkReach, r sinkReach) []sinkReach {
-	for _, have := range list {
+	for i, have := range list {
 		if have.kind == r.kind && have.loc == r.loc {
+			list[i].how |= r.how
 			return list
 		}
 	}
@@ -1103,10 +1111,13 @@ func (a *analysis) through(span ir.Span, f fact, sinks []sinkReach, desc string,
 	pass := domain.TraceStep{Location: a.loc(span), Message: "passed to `" + desc + "`"}
 	for _, r := range sinks {
 		for _, it := range f {
-			if it.kinds&r.kind == 0 {
+			how := carry(it.kinds, r.how) & planes(r.kind)
+			if how == 0 {
 				continue
 			}
-			*reached |= r.kind
+			if how.live() != 0 {
+				*reached |= r.kind
+			}
 			steps := append(traceOf(it.why), pass)
 			steps = append(steps, r.steps...)
 			if len(steps) > maxTraceSteps {
@@ -1114,19 +1125,20 @@ func (a *analysis) through(span ir.Span, f fact, sinks []sinkReach, desc string,
 				half := maxTraceSteps / 2
 				steps = append(steps[:half:half], steps[len(steps)-half:]...)
 			}
-			a.reach(it, sinkReach{kind: r.kind, loc: r.loc, desc: r.desc, steps: steps})
+			a.reach(it, sinkReach{kind: r.kind, how: how, loc: r.loc, desc: r.desc, steps: steps})
 		}
 	}
 }
 
-// keep returns the items of a fact restricted to some kinds.
+// keep returns what is left of a fact that goes through a function whose
+// summary says kinds about the way it takes.
 func keep(f fact, kinds Kinds) fact {
 	if kinds == 0 {
 		return nil
 	}
 	var out fact
 	for _, it := range f {
-		if it.kinds &= kinds; it.kinds != 0 {
+		if it.kinds = carry(it.kinds, kinds); it.kinds != 0 {
 			out = append(out, it)
 		}
 	}
@@ -1333,7 +1345,7 @@ func (a *analysis) model(e *env, in *ir.Instr, k matchKey, class string, args []
 		case PosReceiver:
 			from = recv
 		}
-		from = from.without(fl.Removes)
+		from = from.without(fl.Removes).escape(fl.Quoted)
 		switch fl.To.Kind {
 		case PosReceiver:
 			if recvValue != nil {

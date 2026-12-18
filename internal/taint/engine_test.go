@@ -538,6 +538,35 @@ func TestClosuresAreCalled(t *testing.T) {
 	})
 }
 
+// TestQuotedContext covers escaping for a quoted literal: the value is safe
+// between quotes and nowhere else.
+func TestQuotedContext(t *testing.T) {
+	const esc = "$id = mysqli_real_escape_string($c, $_GET['id']);\n"
+	run(t, []testCase{
+		{"outside quotes", esc + "mysqli_query($c, \"SELECT a FROM t WHERE id = $id\");", []string{at(3, sqli)}},
+		{"inside quotes", esc + "mysqli_query($c, \"SELECT a FROM t WHERE n = '$id'\");\nmysqli_query($c, 'SELECT a FROM t WHERE n = \"' . $id . '\"');", nil},
+		{"concatenation outside quotes", esc + "mysqli_query($c, 'SELECT a FROM t WHERE id = ' . $id . ' LIMIT 1');", []string{at(3, sqli)}},
+		{"both in one query", esc + "mysqli_query($c, \"SELECT a FROM t WHERE n = '$id' AND id = $id\");", []string{at(3, sqli)}},
+		{"backticks quote names, not values", esc + "mysqli_query($c, \"SELECT a FROM t ORDER BY `$id`\");", []string{at(3, sqli)}},
+		{"an escaped quote does not close the literal", esc + "mysqli_query($c, \"SELECT a FROM t WHERE n = 'it\\\\'s $id'\");", nil},
+		{"quotes opened and closed in other statements", esc + "$q = \"SELECT a FROM t WHERE n = '\";\n$q .= $id;\n$q .= \"'\";\nmysqli_query($c, $q);", nil},
+		{"query built in pieces", esc + "$q = 'SELECT a FROM t WHERE 1';\n$q .= \" AND n LIKE '%\" . $id . \"%'\";\nmysqli_query($c, $q);\n$q .= ' ORDER BY ' . $id;\nmysqli_query($c, $q);",
+			[]string{at(7, sqli)}},
+		{"a fragment that is quoted later", esc + "$name = 'user_' . $id;\nmysqli_query($c, \"SELECT a FROM t WHERE n = '$name'\");", nil},
+		{"a fragment that is never quoted", esc + "$where = 'id = ' . $id;\nmysqli_query($c, \"SELECT a FROM t WHERE $where\");", []string{at(4, sqli)}},
+		{"a helper that adds the quotes", "function quote($v) {\n  return \"'\" . $v . \"'\";\n}\n" + esc + "mysqli_query($c, 'SELECT a FROM t WHERE n = ' . quote($id));", nil},
+		{"a helper that builds a condition", "function cond($v) {\n  return 'id = ' . $v;\n}\n" + esc + "mysqli_query($c, 'SELECT a FROM t WHERE ' . cond($id));", []string{at(6, sqli)}},
+		{"a helper that escapes", "function esc($c, $v) {\n  return mysqli_real_escape_string($c, $v);\n}\n$e = esc($c, $_GET['x']);\nmysqli_query($c, \"SELECT a FROM t WHERE id = $e\");\nmysqli_query($c, \"SELECT a FROM t WHERE id = '$e'\");",
+			[]string{at(6, sqli)}},
+		{"a helper that runs the query", "function byId($c, $v) {\n  mysqli_query($c, \"SELECT a FROM t WHERE id = $v\");\n}\nfunction byName($c, $v) {\n  mysqli_query($c, \"SELECT a FROM t WHERE n = '$v'\");\n}\n" + esc + "byId($c, $id);\nbyName($c, $id);",
+			[]string{at(3, sqli)}},
+		{"a number check still clears it", esc + "if (is_numeric($id)) {\n  mysqli_query($c, \"SELECT a FROM t WHERE id = $id\");\n}\n$n = (int) $id;\nmysqli_query($c, \"SELECT a FROM t WHERE id = $n\");", nil},
+		{"escaping for SQL is not escaping for HTML", esc + "echo $id;", []string{at(3, xss)}},
+		{"without escaping, quotes do not help", "$id = $_GET['id'];\nmysqli_query($c, \"SELECT a FROM t WHERE n = '$id'\");", []string{at(3, sqli)}},
+		{"addslashes and the object form", "$a = addslashes($_GET['a']);\n$b = $db->real_escape_string($_GET['b']);\n$db->query(\"SELECT a FROM t WHERE a = '$a' AND b = $b\");", []string{at(4, sqli)}},
+	})
+}
+
 func TestMetamorphic(t *testing.T) {
 	sources := []string{"$_GET['a']", "$_POST['b']", "$_COOKIE['c']"}
 	sinks := []struct {

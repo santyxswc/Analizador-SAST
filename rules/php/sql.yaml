@@ -129,27 +129,32 @@ sinks:
     kind: sql
 
 sanitizers:
-  # Escaping for a quoted SQL string literal. Version 1 cannot tell quoted
-  # from unquoted context, so these are modelled generously (ADR 0003).
+  # Escaping for a quoted SQL string literal. The value is safe between
+  # quotes only: "WHERE id = $id" is an injection whatever was escaped.
   - id: php.mysqli-real-escape-string
     function: mysqli_real_escape_string
     from: arg[1]
     removes: [sql]
+    within: quotes
   - id: php.mysql-real-escape-string
     function: mysql_real_escape_string
     from: arg[0]
     removes: [sql]
+    within: quotes
   - id: php.mysql-escape-string
     function: mysql_escape_string
     from: arg[0]
     removes: [sql]
+    within: quotes
   - id: php.addslashes
     function: addslashes
     from: arg[0]
     removes: [sql]
+    within: quotes
   - id: php.pg-escape-string
     function: pg_escape_string
     removes: [sql]
+    within: quotes
   - id: php.pg-escape-literal
     function: pg_escape_literal
     removes: [sql]
@@ -157,16 +162,19 @@ sanitizers:
     function: sqlite_escape_string
     from: arg[0]
     removes: [sql]
+    within: quotes
   - id: php.mysqli.real-escape-string
     method: { class: mysqli, name: real_escape_string }
     unknown-receiver: match
     from: arg[0]
     removes: [sql]
+    within: quotes
   - id: php.mysqli.escape-string
     method: { class: mysqli, name: escape_string }
     unknown-receiver: match
     from: arg[0]
     removes: [sql]
+    within: quotes
   - id: php.pdo.quote
     method: { class: PDO, name: quote }
     unknown-receiver: match
@@ -177,6 +185,7 @@ sanitizers:
     unknown-receiver: match
     from: arg[0]
     removes: [sql]
+    within: quotes
 
   # Bound parameters travel apart from the query text, so nothing that goes
   # in comes back out as taint.

@@ -35,6 +35,7 @@ type summary struct {
 // inside something it calls.
 type sinkReach struct {
 	kind  Kinds // one bit
+	how   Kinds // which of the three bits of the kind arrive at the sink (see quote.go)
 	loc   domain.Location
 	desc  string             // the sink, for messages
 	steps []domain.TraceStep // from the entry of the function to the sink
@@ -89,7 +90,7 @@ func sameSinks(a, b []sinkReach) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].kind != b[i].kind || a[i].loc != b[i].loc {
+		if a[i].kind != b[i].kind || a[i].how != b[i].how || a[i].loc != b[i].loc {
 			return false
 		}
 	}
@@ -134,6 +135,7 @@ type Engine struct {
 	templates   map[matchKey][]*Template
 	guards      map[string][]*Guard // by function name
 	noReturn    map[string]bool     // functions that never return
+	quoting     bool                // the model has a function that escapes for a quoted literal
 	withMethods map[string]bool     // methods that add data to a rendered template
 	classes     map[string]bool     // classes the model names
 
@@ -205,6 +207,7 @@ func Analyze(ctx context.Context, model *Model, files []*ir.File) ([]domain.Find
 		eng.sinks[key(s.Matcher)] = append(eng.sinks[key(s.Matcher)], s)
 	}
 	for i := range model.Flows {
+		eng.quoting = eng.quoting || model.Flows[i].Quoted != 0
 		f := &model.Flows[i]
 		eng.flows[key(f.Matcher)] = append(eng.flows[key(f.Matcher)], f)
 	}

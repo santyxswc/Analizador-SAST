@@ -258,6 +258,9 @@ func TestSemanticErrors(t *testing.T) {
 		{"guard on a method", map[string]string{
 			"a.yaml": header + "guards:\n  - id: g\n    method: { class: A, name: ok }\n    arg: 0\n    removes: all\n",
 		}, `pack/a.yaml:19:5: `},
+		{"within something else than quotes", map[string]string{
+			"a.yaml": header + "sanitizers:\n  - id: s\n    function: esc\n    removes: [sql]\n    within: brackets\n",
+		}, `pack/a.yaml:22:13: within is quotes, found "brackets"`},
 		{"guard without arg", map[string]string{
 			"a.yaml": header + "guards:\n  - id: g\n    function: ok\n    removes: all\n",
 		}, `pack/a.yaml:19:5: missing required key "arg"`},
