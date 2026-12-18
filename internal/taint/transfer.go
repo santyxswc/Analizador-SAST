@@ -39,6 +39,8 @@ type analysis struct {
 
 	varTypes  map[string]string // class of the variables that only ever hold one class
 	tempTypes map[int]string    // class of the temporaries assigned by "new"
+	varFuncs  map[string]int    // closure held by the variables that only ever hold one, by index in file.Functions
+	tempFuncs map[int]int       // closure held by the temporaries that create one
 	tempKeys  []string
 	mergeKeys []string
 
@@ -136,6 +138,14 @@ func (a *analysis) Entry() state {
 		for k, c := range a.u.captured {
 			st[k] = c
 		}
+	}
+	switch a.fn.Kind {
+	case ir.FuncClosure, ir.FuncArrow:
+		// A closure is summarized over its parameters like any function,
+		// for the calls that are known to reach it.
+		for i, p := range a.fn.Params {
+			st["$"+p.Name] = cell{whole: fact{{label: labelParam + i, kinds: a.all}}}
+		}
 	case ir.FuncNamed, ir.FuncMethod:
 		entry := a.entryPoint()
 		for i, p := range a.fn.Params {
@@ -207,6 +217,9 @@ func (a *analysis) hasThis() bool {
 func (a *analysis) inferTypes() {
 	a.tempTypes = map[int]string{}
 	a.varTypes = map[string]string{}
+	a.tempFuncs = map[int]int{}
+	a.varFuncs = map[string]int{}
+	notOneFunc := map[string]bool{}
 	unsure := map[string]bool{}
 	candidate := func(name, class string) {
 		if old, ok := a.varTypes[name]; class == "" || (ok && old != class) {
@@ -220,6 +233,7 @@ func (a *analysis) inferTypes() {
 		} else {
 			candidate(p.Name, normName(p.Class))
 		}
+		notOneFunc[p.Name] = true // whatever the caller passes
 	}
 	for _, blk := range a.fn.Blocks {
 		for i := range blk.Instrs {
@@ -227,13 +241,18 @@ func (a *analysis) inferTypes() {
 			if in.Dst == nil || len(in.Dst.Path) > 0 {
 				continue
 			}
-			class := ""
+			class, closure := "", -1
 			switch {
 			case in.Op == ir.OpCall && in.Call.Kind == ir.CallNew:
 				class = normName(in.Call.Class)
+			case in.Op == ir.OpClosure:
+				closure = in.Func
 			case in.Op == ir.OpAssign:
 				if p, ok := in.Args[0].(ir.Place); ok && p.IsTemp() {
 					class = a.tempTypes[p.ID]
+					if f, isFunc := a.tempFuncs[p.ID]; isFunc {
+						closure = f
+					}
 				}
 			}
 			switch in.Dst.Root {
@@ -241,17 +260,51 @@ func (a *analysis) inferTypes() {
 				if class != "" {
 					a.tempTypes[in.Dst.ID] = class
 				}
+				if closure >= 0 {
+					a.tempFuncs[in.Dst.ID] = closure
+				}
 			case ir.RootVar:
 				candidate(in.Dst.Name, class)
+				// A variable that holds one closure and nothing else:
+				// a call through it is a call to that closure.
+				if old, seen := a.varFuncs[in.Dst.Name]; closure < 0 || (seen && old != closure) {
+					notOneFunc[in.Dst.Name] = true
+				}
+				a.varFuncs[in.Dst.Name] = closure
 			}
 		}
 	}
 	for name := range unsure {
 		delete(a.varTypes, name)
 	}
+	for name := range notOneFunc {
+		delete(a.varFuncs, name)
+	}
 	if a.fn.Class != "" {
 		a.varTypes["this"] = normName(a.fn.Class)
 	}
+}
+
+// closureOf returns the closure a value holds, when it is certain: the
+// value is the temporary that created the closure, or a variable that is
+// never assigned anything else.
+func (a *analysis) closureOf(v ir.Value) *unit {
+	p, ok := v.(ir.Place)
+	if !ok || len(p.Path) > 0 {
+		return nil
+	}
+	index, found := -1, false
+	switch p.Root {
+	case ir.RootTemp:
+		index, found = a.tempFuncs[p.ID]
+	case ir.RootVar:
+		index, found = a.varFuncs[p.Name]
+	}
+	units := a.eng.prog.byFile[a.u.file]
+	if !found || index < 0 || index >= len(units) {
+		return nil
+	}
+	return units[index]
 }
 
 // typeOf returns the class of a value when it is certain and the program
@@ -1063,7 +1116,14 @@ func (a *analysis) call(e *env, in *ir.Instr) {
 		f := join(a.readAll(e, in.Args, in.Span), recv)
 		a.setDst(e, in, f.step(a.path, in.Span, "returned by `"+desc+"`"))
 	}
-	if c.Kind == ir.CallDynamic || (k.name == "" && c.Kind != ir.CallNew) {
+	if c.Kind == ir.CallDynamic {
+		// $f(...) where $f holds one closure of this function is a call
+		// to that closure.
+		if t := a.closureOf(c.Callee); t != nil {
+			targets, desc = []*unit{t}, c.Callee.String()+"()"
+		}
+	}
+	if len(targets) == 0 && (c.Kind == ir.CallDynamic || (k.name == "" && c.Kind != ir.CallNew)) {
 		desc = "the call"
 		unknown()
 		return

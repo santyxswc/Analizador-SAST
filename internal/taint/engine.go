@@ -146,8 +146,11 @@ type Engine struct {
 
 // maxRunsPerUnit bounds how often one function is analyzed again because a
 // summary it depends on changed. Summaries only grow, so the bound is a
-// defence, not the normal way out.
-const maxRunsPerUnit = 12
+// defence, not the normal way out. The largest cluster of mutually
+// recursive methods met so far, the query builder of the Laravel framework
+// with seven kinds of taint, needs between 13 and 24 runs for its busiest
+// methods.
+const maxRunsPerUnit = 48
 
 // Analyze runs the analysis over the files and returns the findings in a
 // stable order: by file, position and rule.

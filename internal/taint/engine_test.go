@@ -501,3 +501,78 @@ func TestResultsAreDeterministic(t *testing.T) {
 		}
 	}
 }
+
+// TestMetamorphic checks that rewriting a program without changing what it
+// does leaves the answer alone: a flow written in one statement, through
+// variables, through functions, through an array or through an object is
+// the same flow, and a value made safe stays safe along every one of them.
+func TestClosuresAreCalled(t *testing.T) {
+	run(t, []testCase{
+		{"sink inside the closure", "$show = function ($v) {\n  echo $v;\n};\n$show($_GET['q']);\n$show('safe');", []string{at(3, xss)}},
+		{"sanitizer inside the closure", "$clean = function ($v) {\n  return htmlspecialchars($v);\n};\necho $clean($_GET['q']);", nil},
+		{"captured value", "$q = $_GET['q'];\n$get = fn() => $q;\necho $get();", []string{at(4, xss)}},
+		{"captured by use", "$q = $_GET['q'];\n$show = function () use ($q) {\n  echo $q;\n};\n$show();", []string{at(4, xss)}},
+		{"called where it is created", "echo (function ($v) {\n  return intval($v);\n})($_GET['q']);\necho (fn($v) => $v)($_GET['q']);", []string{at(5, xss)}},
+		{"a variable that holds two closures", "$f = function ($v) {\n  return intval($v);\n};\nif ($c) {\n  $f = function ($v) {\n    return $v;\n  };\n}\necho $f($_GET['q']);", []string{at(10, xss)}},
+		{"a parameter is any callable", "function apply($f, $v) {\n  return $f($v);\n}\necho apply('strtoupper', $_GET['q']);", []string{at(5, xss)}},
+	})
+}
+
+func TestMetamorphic(t *testing.T) {
+	sources := []string{"$_GET['a']", "$_POST['b']", "$_COOKIE['c']"}
+	sinks := []struct {
+		rule, stmt, safe string // stmt uses the value <V>; safe makes the value <X> harmless for the rule
+	}{
+		{xss, "echo <V>;", "htmlspecialchars(<X>)"},
+		{sqli, "mysqli_query($db, \"SELECT * FROM t WHERE c = '\" . <V> . \"'\");", "intval(<X>)"},
+		{"php/command-injection", "system('ls ' . <V>);", "escapeshellarg(<X>)"},
+	}
+	// Each shape is a program around a source and a sink statement that
+	// reads the variable $v.
+	shapes := []struct {
+		name string
+		code string
+	}{
+		{"direct", "$v = <SRC>;\n<SINK>"},
+		{"copies", "$a = <SRC>;\n$b = $a;\n$v = $b;\n<SINK>"},
+		{"concatenation", "$v = 'x' . <SRC> . 'y';\n<SINK>"},
+		{"interpolation", "$a = <SRC>;\n$v = \"x {$a} y\";\n<SINK>"},
+		{"ternary", "$v = $c ? <SRC> : 'x';\n<SINK>"},
+		{"branches", "if ($c) {\n  $v = <SRC>;\n} else {\n  $v = 'x';\n}\n<SINK>"},
+		{"loop", "$v = '';\nforeach ($list as $item) {\n  $v .= <SRC>;\n}\n<SINK>"},
+		{"array element", "$data = ['k' => <SRC>, 'other' => 1];\n$v = $data['k'];\n<SINK>"},
+		{"function returns it", "function pass($p) {\n  return $p;\n}\n$v = pass(<SRC>);\n<SINK>"},
+		{"function in a function", "function inner($p) {\n  return $p;\n}\nfunction outer($p) {\n  return inner($p);\n}\n$v = outer(<SRC>);\n<SINK>"},
+		{"sink in a function", "function run($v, $db) {\n  <SINK>\n}\nrun(<SRC>, $db);"},
+		{"object property", "class Box {\n  public $value;\n}\n$box = new Box();\n$box->value = <SRC>;\n$v = $box->value;\n<SINK>"},
+		{"constructor and getter", "class Holder {\n  private $value;\n  function __construct($value) {\n    $this->value = $value;\n  }\n  function get() {\n    return $this->value;\n  }\n}\n$h = new Holder(<SRC>);\n$v = $h->get();\n<SINK>"},
+		{"static method", "class Util {\n  static function pass($p) {\n    return $p;\n  }\n}\n$v = Util::pass(<SRC>);\n<SINK>"},
+		{"closure", "$pass = function ($p) {\n  return $p;\n};\n$v = $pass(<SRC>);\n<SINK>"},
+		{"arrow function with capture", "$a = <SRC>;\n$get = fn() => $a;\n$v = $get();\n<SINK>"},
+		{"by-value default", "function orDefault($p = 'x') {\n  return $p;\n}\n$v = orDefault(<SRC>);\n<SINK>"},
+	}
+	for _, shape := range shapes {
+		for _, sink := range sinks {
+			for _, source := range sources {
+				name := shape.name + "/" + strings.TrimPrefix(sink.rule, "php/") + "/" + source
+				build := func(value string) string {
+					code := strings.ReplaceAll(shape.code, "<SINK>", strings.ReplaceAll(sink.stmt, "<V>", "$v"))
+					return "<?php\n" + strings.ReplaceAll(code, "<SRC>", value)
+				}
+				t.Run(name, func(t *testing.T) {
+					found := analyze(t, build(source))
+					if len(found) != 1 || found[0].RuleID != sink.rule {
+						t.Errorf("tainted: got %v, want one %s\n%s", summarize(found), sink.rule, build(source))
+					}
+					if len(found) == 1 && len(found[0].Trace) < 2 {
+						t.Errorf("tainted: the trace has %d steps, want at least the source and the sink", len(found[0].Trace))
+					}
+					safe := build(strings.ReplaceAll(sink.safe, "<X>", source))
+					if found := analyze(t, safe); len(found) != 0 {
+						t.Errorf("made safe: got %v, want nothing\n%s", summarize(found), safe)
+					}
+				})
+			}
+		}
+	}
+}
