@@ -109,12 +109,22 @@ func FuzzAnalyze(f *testing.F) {
 		"<?php $f = fn($x) => $x . $y; $g = function () use (&$z) { yield $z; }; class C { function m() { return static::$p[1] ?? new self; } }",
 		"<?php switch ($a) { case 1: $b .= \"x{$c['k']}\"; default: goto end; } end: $r = match($a) { 1, 2 => $b, default => throw new E };",
 		"<?php namespace A; use B\\{C, function d}; [$a, [$b]] = $c; $$n = &$o->p; `ls $x`; echo <<<T\n $v {$w->q()}\nT;\n",
+		"<?php $y = $x; $x = $_GET['q']; include 'host.php'; function g() { global $y; include 'host.php'; echo $y; } extract($_POST);",
+		"<?php class K extends Controller { function a($id, Request $r) { return view('v', ['a' => $r->x])->with('b', $id); } }",
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))
 	}
 	w := newWorker(f)
 	model, err := rules.Builtin()
+	if err != nil {
+		f.Fatal(err)
+	}
+	// A second file that includes the fuzzed one, at the top level and
+	// inside a function, so that flows across files are exercised too.
+	host, err := w.Analyze(context.Background(), "host.php", []byte(
+		"<?php\nfunction host($a) {\n  include 'fuzz.php';\n  return $x . $a;\n}\n"+
+			"$x = $_GET['x'];\nrequire __DIR__ . '/fuzz.php';\necho host($_POST['a']), $y;\n"))
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -134,14 +144,19 @@ func FuzzAnalyze(f *testing.F) {
 				t.Fatalf("location %+v outside a file of %d lines", loc, lines)
 			}
 		}
-		findings, stats := taint.Analyze(model, []*ir.File{res.IR})
+		findings, stats := taint.Analyze(model, []*ir.File{res.IR, host.IR})
 		if stats.NotSolved != 0 {
 			t.Fatalf("the dataflow of %d functions did not converge", stats.NotSolved)
 		}
 		for _, finding := range findings {
+			if finding.Location.Path != "fuzz.php" {
+				continue // positions in the host file are not about the input
+			}
 			check(finding.Location)
 			for _, step := range finding.Trace {
-				check(step.Location)
+				if step.Location.Path == "fuzz.php" {
+					check(step.Location)
+				}
 			}
 		}
 	})
