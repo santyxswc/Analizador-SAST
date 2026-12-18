@@ -33,11 +33,96 @@ const casesDir = "../../testdata/cases"
 // cannot share the line. A finding is reported for a whole statement, so an
 // expectation is met by a finding whose lines include the marked one. Every
 // finding must be expected and every expectation must be met.
-var expectation = regexp.MustCompile(`expect(-above)?:\s*([a-z0-9/-]+)`)
+//
+// The corpus of published vulnerabilities has two more markers. "fp:" is a
+// finding the tool reports and should not: it is expected, so that the day
+// it goes away the marker is removed. "todo:" is a flaw the tool misses: no
+// finding is expected, so that the day it is found the marker becomes
+// "expect:".
+var expectation = regexp.MustCompile(`(expect|expect-above|fp):\s*([a-z0-9/-]+)`)
 
-// TestGoldenCases scans every entry of the cases directory as a program of
-// its own: a file alone, or a directory whose files belong together.
-func TestGoldenCases(t *testing.T) {
+// checkProgram scans root as one program and compares the findings with
+// the markers in its files. Paths in messages are relative to base. It
+// returns the number of findings expected.
+func checkProgram(t *testing.T, scanner app.Scanner, base, root string) int {
+	t.Helper()
+	result, err := scanner.Scan(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Stats.Skipped) != 0 || result.Stats.FilesWithSyntaxErrors != 0 || result.Stats.Files == 0 {
+		t.Errorf("test cases must be readable and parse cleanly: %+v", result.Stats)
+	}
+	if result.Stats.Taint.NotSolved != 0 || result.Stats.Taint.NotSettled != 0 {
+		t.Errorf("the analysis did not converge: %+v", result.Stats.Taint)
+	}
+	name := func(path string) string {
+		rel, err := filepath.Rel(base, filepath.FromSlash(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return filepath.ToSlash(rel)
+	}
+
+	type mark struct {
+		file string
+		line int
+		rule string
+	}
+	for _, f := range result.Findings {
+		if f.Snippet == "" || len(f.Trace) < 2 {
+			t.Errorf("%s:%d: a finding needs a snippet and a trace: %+v", f.Location.Path, f.Location.Start.Line, f)
+		}
+	}
+
+	var want []mark
+	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Ext(path) != ".php" {
+			return err
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for i, text := range strings.Split(string(src), "\n") {
+			for _, m := range expectation.FindAllStringSubmatch(text, -1) {
+				target := i + 1
+				if m[1] == "expect-above" {
+					target--
+				}
+				want = append(want, mark{name(path), target, m[2]})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	met := make([]bool, len(want))
+	for _, f := range result.Findings {
+		expected := false
+		for i, w := range want {
+			if w.file == name(f.Location.Path) && w.rule == f.RuleID &&
+				f.Location.Start.Line <= w.line && w.line <= f.Location.End.Line {
+				met[i], expected = true, true
+			}
+		}
+		if !expected {
+			t.Errorf("unexpected finding: %s:%d %s", name(f.Location.Path), f.Location.Start.Line, f.RuleID)
+		}
+	}
+	for i, w := range want {
+		if !met[i] {
+			t.Errorf("missing finding:    %s:%d %s", w.file, w.line, w.rule)
+		}
+	}
+	return len(want)
+}
+
+// newScanner returns a scanner with the built-in rules.
+func newScanner(t *testing.T) app.Scanner {
+	t.Helper()
 	frontend, err := phpfrontend.New()
 	if err != nil {
 		t.Fatal(err)
@@ -46,6 +131,13 @@ func TestGoldenCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: 4, Model: model}
+}
+
+// TestGoldenCases scans every entry of the cases directory as a program of
+// its own: a file alone, or a directory whose files belong together.
+func TestGoldenCases(t *testing.T) {
+	scanner := newScanner(t)
 	entries, err := os.ReadDir(casesDir)
 	if err != nil {
 		t.Fatal(err)
@@ -56,84 +148,39 @@ func TestGoldenCases(t *testing.T) {
 	total := 0
 	for _, entry := range entries {
 		t.Run(entry.Name(), func(t *testing.T) {
-			root := filepath.Join(casesDir, entry.Name())
-			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: 4, Model: model}
-			result, err := scanner.Scan(context.Background(), root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(result.Stats.Skipped) != 0 || result.Stats.FilesWithSyntaxErrors != 0 || result.Stats.Files == 0 {
-				t.Errorf("test cases must be readable and parse cleanly: %+v", result.Stats)
-			}
-			if result.Stats.Taint.NotSolved != 0 || result.Stats.Taint.NotSettled != 0 {
-				t.Errorf("the analysis did not converge: %+v", result.Stats.Taint)
-			}
-			name := func(path string) string {
-				rel, err := filepath.Rel(casesDir, filepath.FromSlash(path))
-				if err != nil {
-					t.Fatal(err)
-				}
-				return filepath.ToSlash(rel)
-			}
-
-			type mark struct {
-				file string
-				line int
-				rule string
-			}
-			for _, f := range result.Findings {
-				if f.Snippet == "" || len(f.Trace) < 2 {
-					t.Errorf("%s:%d: a finding needs a snippet and a trace: %+v", f.Location.Path, f.Location.Start.Line, f)
-				}
-			}
-
-			var want []mark
-			err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-				if err != nil || d.IsDir() || filepath.Ext(path) != ".php" {
-					return err
-				}
-				src, err := os.ReadFile(path)
-				if err != nil {
-					return err
-				}
-				for i, text := range strings.Split(string(src), "\n") {
-					for _, m := range expectation.FindAllStringSubmatch(text, -1) {
-						target := i + 1
-						if m[1] != "" {
-							target--
-						}
-						want = append(want, mark{name(path), target, m[2]})
-					}
-				}
-				return nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			met := make([]bool, len(want))
-			for _, f := range result.Findings {
-				expected := false
-				for i, w := range want {
-					if w.file == name(f.Location.Path) && w.rule == f.RuleID &&
-						f.Location.Start.Line <= w.line && w.line <= f.Location.End.Line {
-						met[i], expected = true, true
-					}
-				}
-				if !expected {
-					t.Errorf("unexpected finding: %s:%d %s", name(f.Location.Path), f.Location.Start.Line, f.RuleID)
-				}
-			}
-			for i, w := range want {
-				if !met[i] {
-					t.Errorf("missing finding:    %s:%d %s", w.file, w.line, w.rule)
-				}
-			}
-			total += len(want)
+			total += checkProgram(t, scanner, casesDir, filepath.Join(casesDir, entry.Name()))
 		})
 	}
 	if total == 0 {
 		t.Error("the test cases expect no finding at all")
+	}
+}
+
+const cvesDir = "../../testdata/cves"
+
+// TestPublishedVulnerabilities scans the reproductions of published flaws:
+// the shape of the code before the fix, and after it. See the README of
+// the directory for what each one stands for.
+func TestPublishedVulnerabilities(t *testing.T) {
+	scanner := newScanner(t)
+	entries, err := os.ReadDir(cvesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		cases++
+		for _, state := range []string{"vulnerable", "fixed"} {
+			t.Run(entry.Name()+"/"+state, func(t *testing.T) {
+				checkProgram(t, scanner, cvesDir, filepath.Join(cvesDir, entry.Name(), state))
+			})
+		}
+	}
+	if cases == 0 {
+		t.Fatal("no published vulnerability found")
 	}
 }
 
