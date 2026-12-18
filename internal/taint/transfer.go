@@ -734,7 +734,7 @@ func (a *analysis) closure(e *env, in *ir.Instr) {
 		return
 	}
 	target := a.u.file.Functions[in.Func]
-	real := func(f fact) fact { return f.only(labelSource, a.all) }
+	sourced := func(f fact) fact { return f.only(labelSource, a.all) }
 	st := state{}
 	names := make([]string, 0, len(target.Captures)+1)
 	for _, c := range target.Captures {
@@ -742,7 +742,7 @@ func (a *analysis) closure(e *env, in *ir.Instr) {
 	}
 	names = append(names, "this")
 	for _, name := range names {
-		if c := a.cellOf(e, ir.Var(name)).mapFacts(real); !c.empty() {
+		if c := a.cellOf(e, ir.Var(name)).mapFacts(sourced); !c.empty() {
 			st["$"+name] = c
 		}
 	}

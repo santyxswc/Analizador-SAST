@@ -595,7 +595,7 @@ func (l *lowerer) binary(n *ts.Node) ir.Value {
 		return m
 
 	case "instanceof":
-		class := ir.Value(ir.Null)
+		var class ir.Value
 		switch l.kind(right) {
 		case "name", "qualified_name", "relative_name":
 			resolved, _ := l.className(l.text(right))

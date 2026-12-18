@@ -233,7 +233,7 @@ func (l *lowerer) collect(n *ts.Node, keep func(c *ts.TreeCursor, named bool) bo
 		child := c.Node()
 		id := child.KindId()
 		named := l.isNamed(id)
-		if !(named && l.kindOfID(id) == "comment") && keep(c, named) {
+		if (!named || l.kindOfID(id) != "comment") && keep(c, named) {
 			out = append(out, *child)
 		}
 		if !c.GotoNextSibling() {

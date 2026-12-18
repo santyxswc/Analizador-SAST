@@ -336,7 +336,7 @@ func (b *builder) source(path string, n *yaml.Node) {
 			return
 		}
 		if r.Equals.Kind != 0 {
-			if s.Arg, err = argIndex(path, n, &r.Arg, "arg", true); err != nil {
+			if s.Arg, err = argIndex(path, n, &r.Arg, "arg"); err != nil {
 				b.fail(err)
 				return
 			}
@@ -460,7 +460,7 @@ func (b *builder) guard(path string, n *yaml.Node) {
 		b.fail(nodeError(path, n, "a guard is a function"))
 		return
 	}
-	arg, err := argIndex(path, n, &r.Arg, "arg", true)
+	arg, err := argIndex(path, n, &r.Arg, "arg")
 	if err != nil {
 		b.fail(err)
 		return
@@ -476,7 +476,7 @@ func (b *builder) guard(path string, n *yaml.Node) {
 	}
 	g := taint.Guard{ID: id, Matcher: m, Arg: arg, Removes: removes, Pattern: -1}
 	if r.SafePattern.Kind != 0 {
-		if g.Pattern, err = argIndex(path, n, &r.SafePattern, "safe-pattern", true); err != nil {
+		if g.Pattern, err = argIndex(path, n, &r.SafePattern, "safe-pattern"); err != nil {
 			b.fail(err)
 			return
 		}
@@ -491,7 +491,7 @@ func (b *builder) guard(path string, n *yaml.Node) {
 			return
 		}
 		for _, item := range r.Trusted.Content {
-			t, err := argIndex(path, n, item, "trusted", true)
+			t, err := argIndex(path, n, item, "trusted")
 			if err != nil {
 				b.fail(err)
 				return
@@ -508,12 +508,9 @@ func (b *builder) guard(path string, n *yaml.Node) {
 
 // argIndex reads an argument position written as a plain non-negative
 // integer.
-func argIndex(path string, entry, n *yaml.Node, key string, required bool) (int, error) {
+func argIndex(path string, entry, n *yaml.Node, key string) (int, error) {
 	if n.Kind == 0 {
-		if required {
-			return 0, nodeError(path, entry, "missing required key %q", key)
-		}
-		return -1, nil
+		return 0, nodeError(path, entry, "missing required key %q", key)
 	}
 	if n.Kind != yaml.ScalarNode || n.Tag != "!!int" || !isDecimal(n.Value) {
 		return 0, nodeError(path, n, "%s is a non-negative integer in plain decimal, found %s", key, describe(n))

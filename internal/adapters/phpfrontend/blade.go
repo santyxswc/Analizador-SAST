@@ -512,10 +512,10 @@ func (t *bladeTranslator) phpEnd(from int) int {
 				return len(src)
 			}
 			i = end
-		case c == '#' && !(i+1 < len(src) && src[i+1] == '['),
+		case c == '#' && (i+1 >= len(src) || src[i+1] != '['),
 			c == '/' && i+1 < len(src) && src[i+1] == '/':
 			// A line comment ends at the line break or at "?>", which still closes the tag.
-			for i < len(src) && src[i] != '\n' && !(src[i] == '?' && i+1 < len(src) && src[i+1] == '>') {
+			for i < len(src) && src[i] != '\n' && (src[i] != '?' || i+1 >= len(src) || src[i+1] != '>') {
 				i++
 			}
 		case c == '/' && i+1 < len(src) && src[i+1] == '*':
