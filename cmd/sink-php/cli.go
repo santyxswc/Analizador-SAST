@@ -84,6 +84,20 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	return root
 }
 
+// readBaseline reads the fingerprints of an earlier SARIF report.
+func readBaseline(path string) (map[string]bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open the baseline: %w", err)
+	}
+	defer file.Close()
+	known, err := report.ReadBaseline(file)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return known, nil
+}
+
 // newRulesCommand builds "rules validate" and "rules list".
 func newRulesCommand(stdout io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
@@ -189,6 +203,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 		stats    bool
 		workers  int
 		ruleDirs []string
+		baseline string
 	)
 	cmd := &cobra.Command{
 		Use:   "scan <path>",
@@ -219,7 +234,13 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("load the rules: %w", err)
 			}
-			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: workers, Model: model}
+			var known map[string]bool
+			if baseline != "" {
+				if known, err = readBaseline(baseline); err != nil {
+					return err
+				}
+			}
+			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: workers, Model: model, Baseline: known}
 			result, err := scanner.Scan(cmd.Context(), filepath.Clean(args[0]))
 			if err != nil {
 				return err
@@ -243,6 +264,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVarP(&output, "output", "o", "", "write the report to this file instead of standard output")
 	cmd.Flags().BoolVar(&stats, "stats", false, "print parse statistics to standard error")
 	cmd.Flags().StringArrayVar(&ruleDirs, "rules", nil, "directory with more rule files, added to the built-in ones (repeatable)")
+	cmd.Flags().StringVar(&baseline, "baseline", "", "SARIF report of an earlier scan: findings it already has are not reported")
 	cmd.Flags().IntVar(&workers, "workers", runtime.GOMAXPROCS(0), "number of files analyzed in parallel")
 	return cmd
 }

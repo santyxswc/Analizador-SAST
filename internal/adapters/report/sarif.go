@@ -92,6 +92,48 @@ type sarifResult struct {
 	Message   sarifText       `json:"message"`
 	Locations []sarifLocation `json:"locations"`
 	CodeFlows []sarifCodeFlow `json:"codeFlows,omitempty"`
+
+	// PartialFingerprints lets Code Scanning, and a later scan with
+	// --baseline, recognize the result after the code around it moved.
+	PartialFingerprints map[string]string `json:"partialFingerprints,omitempty"`
+}
+
+// fingerprintKey names the fingerprint of a flow. The suffix is the version
+// of the way it is computed.
+const fingerprintKey = "sinkPhpFlow/v1"
+
+// maxBaselineBytes bounds the report read as a baseline.
+const maxBaselineBytes = 256 << 20
+
+// ReadBaseline returns the fingerprints of the results of a SARIF report
+// written by an earlier scan.
+func ReadBaseline(r io.Reader) (map[string]bool, error) {
+	var log struct {
+		Runs []struct {
+			Results []struct {
+				PartialFingerprints map[string]string `json:"partialFingerprints"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	limited := &io.LimitedReader{R: r, N: maxBaselineBytes + 1}
+	if err := json.NewDecoder(limited).Decode(&log); err != nil {
+		if limited.N <= 0 {
+			return nil, fmt.Errorf("baseline is larger than %d bytes", maxBaselineBytes)
+		}
+		return nil, fmt.Errorf("baseline is not a SARIF report: %w", err)
+	}
+	if log.Runs == nil {
+		return nil, fmt.Errorf("baseline is not a SARIF report: it has no runs")
+	}
+	known := map[string]bool{}
+	for _, run := range log.Runs {
+		for _, result := range run.Results {
+			if fp := result.PartialFingerprints[fingerprintKey]; fp != "" {
+				known[fp] = true
+			}
+		}
+	}
+	return known, nil
 }
 
 // sarifCodeFlow is the path of the data of one result. A flow has one
@@ -174,6 +216,9 @@ func (s SARIF) Report(w io.Writer, r app.Result) error {
 			Level:     string(ruleLevel[f.RuleID]),
 			Message:   sarifText{Text: f.Message},
 			Locations: []sarifLocation{physicalLocation(f.Location)},
+		}
+		if f.Fingerprint != "" {
+			result.PartialFingerprints = map[string]string{fingerprintKey: f.Fingerprint}
 		}
 		if len(f.Trace) > 0 {
 			flow := sarifThreadFlow{Locations: make([]sarifThreadFlowLocation, 0, len(f.Trace))}

@@ -288,3 +288,42 @@ func TestRulesCommands(t *testing.T) {
 		t.Errorf("scan with a bad pack: exit code %d, want %d", code, exitError)
 	}
 }
+
+func TestBaseline(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "page.php")
+	sarif := filepath.Join(dir, "known.sarif")
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(source, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("<?php\n$q = $_GET['q'];\necho $q;\necho $q;\n")
+	if code, _, stderr := runCLI(t, "scan", "--format", "sarif", "-o", sarif, source); code != exitFindings {
+		t.Fatalf("first scan: exit code %d, stderr %q", code, stderr)
+	}
+
+	// The same code, moved down and reformatted, is all known.
+	write("<?php\n\n// a comment\n$q  =  $_GET['q'];\n\necho   $q;\necho $q;\n")
+	code, out, stderr := runCLI(t, "scan", "--stats", "--baseline", sarif, source)
+	if code != exitClean || !strings.Contains(stderr, "findings in baseline:     2") {
+		t.Errorf("unchanged code: exit code %d, output %q, stderr %q", code, out, stderr)
+	}
+
+	// A new flow is reported; the known ones stay out.
+	write("<?php\n$q = $_GET['q'];\necho $q;\necho $q;\nprint $_POST['new'];\n")
+	code, out, _ = runCLI(t, "scan", "--baseline", sarif, source)
+	if code != exitFindings || !strings.Contains(out, ":5:") || !strings.Contains(out, "1 finding in") {
+		t.Errorf("new flow: exit code %d, output %q", code, out)
+	}
+
+	// A file that is not a report is an error, not an empty baseline.
+	if code, _, _ := runCLI(t, "scan", "--baseline", source, source); code != exitError {
+		t.Errorf("bad baseline: exit code %d, want %d", code, exitError)
+	}
+	if code, _, _ := runCLI(t, "scan", "--baseline", filepath.Join(dir, "missing.sarif"), source); code != exitError {
+		t.Errorf("missing baseline: exit code %d, want %d", code, exitError)
+	}
+}

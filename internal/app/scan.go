@@ -11,6 +11,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -79,6 +81,7 @@ type Stats struct {
 	OpaqueInstructions    int
 	Taint                 taint.Stats // work done by the taint analysis
 	Suppressed            int         // findings silenced by a comment in the source
+	Baselined             int         // findings left out because the baseline has them
 	Skipped               []Skipped
 }
 
@@ -99,6 +102,10 @@ type Scanner struct {
 	// the files are parsed and lowered, and only what the frontend itself
 	// reports is returned.
 	Model *taint.Model
+
+	// Baseline holds the fingerprints of findings that are already known.
+	// They are counted and left out of the result.
+	Baseline map[string]bool
 }
 
 // Scan analyzes every PHP file under root. Problems with single files are
@@ -219,7 +226,7 @@ feed:
 		// enters in one file may reach a sink in another.
 		result.Rules = s.Model.Rules
 		found, stats := taint.Analyze(s.Model, program)
-		found, result.Stats.Suppressed = s.finish(found)
+		found = s.finish(found, &result.Stats)
 		result.Findings = append(result.Findings, found...)
 		result.Stats.Taint = stats
 	}
@@ -256,37 +263,82 @@ const maxSnippetBytes = 200
 // read.
 const SuppressMarker = "sink-php:ignore"
 
-// finish fills in the source line of every finding and drops the findings
-// that the source silences. Files are read again here, and only the ones
-// with findings: keeping every source in memory during the analysis would
-// cost more than these few reads.
-func (s Scanner) finish(findings []domain.Finding) (kept []domain.Finding, suppressed int) {
-	var path string
-	var lines []string
-	for _, f := range findings {
-		if f.Location.Path != path {
-			path, lines = f.Location.Path, nil
+// finish fills in the source line and the fingerprint of every finding and
+// drops the findings that the source silences or the baseline already has.
+// Files are read again here, and only the ones with findings: keeping every
+// source in memory during the analysis would cost more than these few reads.
+func (s Scanner) finish(findings []domain.Finding, stats *Stats) []domain.Finding {
+	files := map[string][]string{}
+	linesOf := func(path string) []string {
+		lines, ok := files[path]
+		if !ok {
 			if src, err := s.Sources.Read(filepath.FromSlash(path)); err == nil {
 				lines = strings.Split(string(src), "\n")
 			}
+			files[path] = lines
 		}
-		n := f.Location.Start.Line
-		if n < 1 || n > len(lines) {
+		return lines
+	}
+	lineAt := func(loc domain.Location) (string, bool) {
+		lines := linesOf(loc.Path)
+		if n := loc.Start.Line; n >= 1 && n <= len(lines) {
+			return lines[n-1], true
+		}
+		return "", false
+	}
+
+	kept := findings[:0:0]
+	seen := map[string]int{}
+	for _, f := range findings {
+		line, ok := lineAt(f.Location)
+		if !ok {
 			kept = append(kept, f)
 			continue
 		}
-		if silenced(lines[n-1], f.RuleID) || (n >= 2 && silenced(lines[n-2], f.RuleID)) {
-			suppressed++
+		if silenced(line, f.RuleID) {
+			stats.Suppressed++
 			continue
 		}
-		line := strings.TrimSpace(lines[n-1])
-		if len(line) > maxSnippetBytes {
-			line = line[:maxSnippetBytes]
+		if above, ok := lineAt(domain.Location{Path: f.Location.Path, Start: domain.Position{Line: f.Location.Start.Line - 1}}); ok && silenced(above, f.RuleID) {
+			stats.Suppressed++
+			continue
 		}
-		f.Snippet = strings.ToValidUTF8(line, "\uFFFD")
+
+		// The fingerprint: where the data enters and where it is used,
+		// as text, so that lines moving up or down do not change it.
+		parts := []string{f.RuleID, f.Location.Path, squeeze(line)}
+		if len(f.Trace) > 0 {
+			origin := f.Trace[0].Location
+			text, _ := lineAt(origin)
+			parts = append(parts, origin.Path, squeeze(text))
+		}
+		sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+		f.Fingerprint = hex.EncodeToString(sum[:12])
+		// The same text twice in a file gives the same hash: number them
+		// in report order, which is the order in the file.
+		seen[f.Fingerprint]++
+		if n := seen[f.Fingerprint]; n > 1 {
+			f.Fingerprint = fmt.Sprintf("%s-%d", f.Fingerprint, n)
+		}
+		if s.Baseline[f.Fingerprint] {
+			stats.Baselined++
+			continue
+		}
+
+		snippet := strings.TrimSpace(line)
+		if len(snippet) > maxSnippetBytes {
+			snippet = snippet[:maxSnippetBytes]
+		}
+		f.Snippet = strings.ToValidUTF8(snippet, "\uFFFD")
 		kept = append(kept, f)
 	}
-	return kept, suppressed
+	return kept
+}
+
+// squeeze removes all white space from a line, so that reformatting does
+// not change a fingerprint.
+func squeeze(line string) string {
+	return strings.Join(strings.Fields(line), "")
 }
 
 // silenced reports whether a source line carries a marker that covers the

@@ -61,6 +61,13 @@ type Finding struct {
 	Location Location
 	Snippet  string // the source line where the finding starts, trimmed
 
+	// Fingerprint identifies the finding across scans of a changing
+	// program. It is made of the rule, the two files and the text of the
+	// lines where the data enters and where it is used, so it survives
+	// edits elsewhere in those files. It is empty when the source could
+	// not be read back.
+	Fingerprint string
+
 	// Trace is the path of the data, from the source to the sink. It is
 	// empty for findings that are not about a flow.
 	Trace []TraceStep
