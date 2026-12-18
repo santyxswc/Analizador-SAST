@@ -130,6 +130,14 @@ type Engine struct {
 	flows       map[matchKey][]*Flow
 	classes     map[string]bool // classes the model names
 
+	includes map[*ir.Instr][]*unit // resolved include statements
+
+	// globals is what the variables of the global scope may hold when the
+	// top-level code of any file ends. It is what "global $x" reads in a
+	// function: which script ran before is not known there.
+	globals       state
+	globalReaders map[*unit]struct{}
+
 	stats Stats
 }
 
@@ -149,6 +157,9 @@ func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 		sinks:       map[matchKey][]*Sink{},
 		flows:       map[matchKey][]*Flow{},
 		classes:     map[string]bool{},
+
+		includes:      map[*ir.Instr][]*unit{},
+		globalReaders: map[*unit]struct{}{},
 	}
 	key := func(m Matcher) matchKey {
 		if m.Class != "" {
@@ -211,45 +222,68 @@ func (eng *Engine) run() {
 		a.run()
 		u.findings = a.found
 
-		// Closures created here start from what they capture.
+		// Closures created here start from what they capture, and files
+		// included here from the variables in scope.
 		for index, captured := range a.closures {
-			target := eng.prog.byFile[u.file][index]
-			if target == nil {
-				continue
+			if target := eng.prog.byFile[u.file][index]; target != nil {
+				a.entries[target], _ = joinStates(a.entries[target], captured)
 			}
-			if merged, grew := joinStates(target.captured, captured); grew {
+		}
+		for _, target := range sortedUnits(keysOf(a.entries)) {
+			if merged, grew := joinStates(target.captured, a.entries[target]); grew {
 				target.captured = merged
 				push(target)
 			}
 		}
 
-		if !a.sum.equal(u.sum) {
-			u.sum = a.sum
-			dependents := make([]*unit, 0, len(u.dependents))
-			for d := range u.dependents {
-				dependents = append(dependents, d)
+		changed := !a.sum.equal(u.sum)
+		u.sum = a.sum
+		if u.fn.Kind == ir.FuncMain {
+			if merged, grew := joinStates(u.exit, a.exit); grew {
+				u.exit, changed = merged, true
 			}
-			sort.Slice(dependents, func(i, j int) bool { return dependents[i].id < dependents[j].id })
-			for _, d := range dependents {
+			if merged, grew := joinStates(eng.globals, own(a.exit)); grew {
+				eng.globals = merged
+				for _, reader := range sortedUnits(eng.globalReaders) {
+					push(reader)
+				}
+			}
+		}
+		if changed {
+			for _, d := range sortedUnits(u.dependents) {
 				push(d)
 			}
 		}
 	}
 }
 
+// keysOf returns the keys of a map of units as a set.
+func keysOf(m map[*unit]state) map[*unit]struct{} {
+	out := make(map[*unit]struct{}, len(m))
+	for u := range m {
+		out[u] = struct{}{}
+	}
+	return out
+}
+
 // findings gathers the findings of every unit, drops repeats and sorts.
-// The same sink can be reached from several callers; it is reported once,
-// with the trace found first in file order.
+// A finding is one source reaching one sink: a sink that several sources
+// reach, such as the one echo of a page template, is reported once for each
+// of them, and the same flow found through several callers only once.
 func (eng *Engine) findings() []domain.Finding {
 	type key struct {
-		loc  domain.Location
-		rule int
+		loc    domain.Location
+		source domain.Location
+		rule   int
 	}
 	seen := map[key]bool{}
 	var out []domain.Finding
 	for _, u := range eng.prog.units {
 		for _, f := range u.findings {
-			k := key{f.loc, f.rule}
+			k := key{loc: f.loc, rule: f.rule}
+			if len(f.trace) > 0 {
+				k.source = f.trace[0].Location
+			}
 			if seen[k] {
 				continue
 			}
@@ -273,9 +307,28 @@ func (eng *Engine) findings() []domain.Finding {
 		if a.Location.Start.Column != b.Location.Start.Column {
 			return a.Location.Start.Column < b.Location.Start.Column
 		}
-		return a.RuleID < b.RuleID
+		if a.RuleID != b.RuleID {
+			return a.RuleID < b.RuleID
+		}
+		return sourceBefore(a, b)
 	})
 	return out
+}
+
+// sourceBefore orders two findings at the same sink by where their data
+// comes from.
+func sourceBefore(a, b domain.Finding) bool {
+	if len(a.Trace) == 0 || len(b.Trace) == 0 {
+		return len(a.Trace) < len(b.Trace)
+	}
+	x, y := a.Trace[0].Location, b.Trace[0].Location
+	if x.Path != y.Path {
+		return x.Path < y.Path
+	}
+	if x.Start.Line != y.Start.Line {
+		return x.Start.Line < y.Start.Line
+	}
+	return x.Start.Column < y.Start.Column
 }
 
 // ruleOf returns the rule that reports a kind, or -1.

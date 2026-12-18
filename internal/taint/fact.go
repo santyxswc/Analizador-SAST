@@ -49,31 +49,45 @@ const (
 	labelParam  = 2 // labelParam+i is parameter i on entry
 )
 
-// item is taint from one origin along one path.
+// origin identifies where real taint entered the program: the place of the
+// expression that read the source.
+type origin struct {
+	path string
+	span ir.Span
+
+	// via is set while the taint is inside a file that was included: it is
+	// the code that included the file and brought the taint in. A file is
+	// analyzed once for everything that includes it, and this is what
+	// keeps the data of one includer from coming out in another.
+	via *unit
+}
+
+// item is taint from one origin.
 type item struct {
 	// label is labelSource for real taint. The other labels mark data that
 	// is tainted only if the caller passes tainted data; they exist to
 	// build the summary of the function.
 	label int
 
-	// kinds are the kinds the data is still tainted for on this path.
-	// Sanitizers remove bits.
+	// from tells real taint from different sources apart, so that a sink
+	// several sources reach is reported for each of them. It is the zero
+	// value for the other labels.
+	from origin
+
+	// kinds are the kinds the data is still tainted for. Sanitizers remove
+	// bits.
 	kinds Kinds
 
 	why *Step
 }
 
-// maxItemsPerLabel bounds how many paths with different kinds a fact keeps
-// for one origin.
-const maxItemsPerLabel = 4
+// maxItemsPerLabel bounds how many origins a fact tells apart. Taint from
+// further origins is still tracked, but under the first one.
+const maxItemsPerLabel = 8
 
-// fact is the taint of one value: a small set of items. A nil fact is clean.
-// Facts are immutable; every operation returns a new one.
-//
-// Keeping one item per path, instead of one set of kinds per value, is what
-// lets a finding explain itself: when a value is tainted for sql through one
-// path and for html through another, each kind keeps the trace that really
-// carried it.
+// fact is the taint of one value: a small set of items, at most one for
+// each label and origin. A nil fact is clean. Facts are immutable; every
+// operation returns a new one.
 type fact []item
 
 // kindsOf returns the union of the kinds of the items with a label.
@@ -87,44 +101,43 @@ func (f fact) kindsOf(label int) Kinds {
 	return k
 }
 
-// find returns an item with the label that carries kind, if any.
-func (f fact) find(label int, kind Kinds) (item, bool) {
+// count returns how many items have a label.
+func (f fact) count(label int) int {
+	n := 0
 	for _, it := range f {
-		if it.label == label && it.kinds&kind != 0 {
-			return it, true
+		if it.label == label {
+			n++
 		}
 	}
-	return item{}, false
+	return n
 }
 
-// labels returns the labels present in the fact, in increasing order.
-func (f fact) labels() []int {
-	var out []int
-	for _, it := range f {
-		seen := false
-		for _, l := range out {
-			seen = seen || l == it.label
-		}
-		if !seen {
-			out = append(out, it.label)
-		}
-	}
-	sort.Ints(out)
-	return out
-}
-
-// covers reports whether a already holds everything b does.
+// covers reports whether a already holds everything b does: joining b into
+// a would change nothing.
 func covers(a, b fact) bool {
-	for _, it := range b {
-		if it.kinds&^a.kindsOf(it.label) != 0 {
+	for _, in := range b {
+		if !a.holds(in) {
 			return false
 		}
 	}
 	return true
 }
 
-// union returns the join of two facts and whether it holds more than a:
-// some label gained a kind.
+// holds reports whether the fact already accounts for an item.
+func (f fact) holds(in item) bool {
+	for _, have := range f {
+		if have.label == in.label && have.from == in.from {
+			return have.kinds.Has(in.kinds)
+		}
+	}
+	// An origin the fact does not tell apart: it is accounted for when the
+	// fact has no room for more origins and already carries the kinds.
+	return f.count(in.label) >= maxItemsPerLabel && f.kindsOf(in.label).Has(in.kinds)
+}
+
+// union returns the join of two facts and whether it holds more than a.
+// The order of growth is finite: an item can gain kinds, and a fact can
+// gain origins up to a bound.
 func union(a, b fact) (fact, bool) {
 	if len(b) == 0 {
 		return a, false
@@ -136,33 +149,25 @@ func union(a, b fact) (fact, bool) {
 		return a, false
 	}
 
-	out := make(fact, 0, len(a)+len(b))
-	out = append(out, a...)
+	out := make(fact, len(a), len(a)+len(b))
+	copy(out, a)
+next:
 	for _, in := range b {
-		if in.kinds&^out.kindsOf(in.label) == 0 {
-			continue
-		}
-		// The new item replaces the ones it covers.
-		kept := out[:0]
-		count := 0
-		for _, have := range out {
-			if have.label == in.label && in.kinds.Has(have.kinds) {
+		first := -1
+		for i := range out {
+			if out[i].label != in.label {
 				continue
 			}
-			if have.label == in.label {
-				count++
+			if out[i].from == in.from {
+				out[i].kinds |= in.kinds
+				continue next
 			}
-			kept = append(kept, have)
+			if first < 0 {
+				first = i
+			}
 		}
-		out = kept
-		if count >= maxItemsPerLabel {
-			// Too many distinct paths: fold the new one into the first.
-			for i := range out {
-				if out[i].label == in.label {
-					out[i].kinds |= in.kinds
-					break
-				}
-			}
+		if first >= 0 && out.count(in.label) >= maxItemsPerLabel {
+			out[first].kinds |= in.kinds
 			continue
 		}
 		out = append(out, in)

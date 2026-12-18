@@ -27,7 +27,8 @@ const (
 )
 
 // analyze lowers the sources and runs the taint analysis on them as one
-// program. Sources are named a.php, b.php, ... in order.
+// program. Sources are named a.php, b.php, ... in order; a source that
+// starts with a line "@path" is given that path instead.
 func analyze(t testing.TB, sources ...string) []domain.Finding {
 	t.Helper()
 	frontend, err := phpfrontend.New()
@@ -46,6 +47,9 @@ func analyze(t testing.TB, sources ...string) []domain.Finding {
 	var files []*ir.File
 	for i, src := range sources {
 		name := string(rune('a'+i)) + ".php"
+		if rest, ok := strings.CutPrefix(src, "@"); ok {
+			name, src, _ = strings.Cut(rest, "\n")
+		}
 		res, err := worker.Analyze(context.Background(), name, []byte(src))
 		if err != nil {
 			t.Fatal(err)
@@ -241,6 +245,76 @@ func TestFlowsAcrossFiles(t *testing.T) {
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("got %v, want %v", got, want)
 	}
+}
+
+// program analyzes several files and compares the findings. The first
+// source is a.php, the second b.php, and so on; directories are part of the
+// names given in paths.
+func program(t *testing.T, want []string, sources ...string) {
+	t.Helper()
+	got := summarize(analyze(t, sources...))
+	sort.Strings(want)
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestIncludesShareVariables(t *testing.T) {
+	t.Run("the included file sees the variables of the includer", func(t *testing.T) {
+		program(t, []string{"b.php:2 " + xss},
+			"<?php\n$title = $_GET['t'];\nrequire 'b.php';\n",
+			"<?php\necho \"<h1>$title</h1>\";\n")
+	})
+	t.Run("the includer sees the variables of the included file", func(t *testing.T) {
+		program(t, []string{"a.php:3 " + xss},
+			"<?php\ninclude __DIR__ . '/b.php';\necho $html;\n",
+			"<?php\n$html .= '<pre>' . $_GET['name'] . '</pre>';\n")
+	})
+	t.Run("a path that ends in a variable is resolved by its directory", func(t *testing.T) {
+		program(t, []string{"app/index.php:3 " + xss},
+			"@app/index.php\n<?php\nrequire_once ROOT . \"pages/source/{$level}\";\necho $html;\n",
+			"@app/pages/source/low.php\n<?php\n$html = $_GET['name'];\n",
+			"@app/pages/source/high.php\n<?php\n$html = htmlspecialchars($_GET['name']);\n",
+			"@app/pages/other.php\n<?php\n$html = $_GET['other'];\n")
+	})
+	t.Run("a relative path is resolved against the including file", func(t *testing.T) {
+		program(t, []string{"one/index.php:3 " + xss},
+			"@one/index.php\n<?php\nrequire 'lib.php';\necho $v;\n",
+			"@one/lib.php\n<?php\n$v = $_GET['v'];\n",
+			"@two/index.php\n<?php\nrequire 'lib.php';\necho $v;\n",
+			"@two/lib.php\n<?php\n$v = 'safe';\n")
+	})
+	t.Run("a shared file does not carry variables from one page to another", func(t *testing.T) {
+		program(t, []string{"one.php:4 " + xss},
+			"@one.php\n<?php\n$html = $_GET['q'];\nrequire 'lib.php';\necho $html;\n",
+			"@two.php\n<?php\n$html = 'safe';\nrequire 'lib.php';\necho $html;\n",
+			"@lib.php\n<?php\n$ready = true;\n")
+	})
+	t.Run("a shared file gives each page back only its own data", func(t *testing.T) {
+		program(t, []string{"one.php:4 " + xss},
+			"@one.php\n<?php\n$html = $_GET['q'];\nrequire 'lib.php';\necho $html, $box;\n",
+			"@two.php\n<?php\n$html = 'safe';\nrequire 'lib.php';\necho $html, $box;\n",
+			"@lib.php\n<?php\nif (!isset($html)) {\n  $html = '';\n}\n$box = \"<div>$html</div>\";\n")
+	})
+	t.Run("a file that is not included shares nothing", func(t *testing.T) {
+		program(t, nil,
+			"<?php\necho $html;\n",
+			"<?php\n$html = $_GET['name'];\n")
+	})
+	t.Run("an include that fixes nothing is not followed", func(t *testing.T) {
+		program(t, nil,
+			"<?php\ninclude $page;\necho $html;\n",
+			"<?php\n$html = $_GET['name'];\n")
+	})
+	t.Run("includes that form a cycle", func(t *testing.T) {
+		program(t, []string{"a.php:3 " + xss, "b.php:3 " + xss},
+			"<?php\ninclude 'b.php';\necho $x;\n$y = $_GET['y'];\n",
+			"<?php\ninclude 'a.php';\necho $y;\n$x = $_GET['x'];\n")
+	})
+	t.Run("a global read in a function", func(t *testing.T) {
+		program(t, []string{"a.php:5 " + xss},
+			"<?php\n$banner = $_GET['b'];\nfunction show() {\n  global $banner;\n  echo $banner;\n}\n")
+	})
 }
 
 func TestTraceExplainsTheFlow(t *testing.T) {

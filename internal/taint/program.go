@@ -8,6 +8,8 @@
 package taint
 
 import (
+	"path"
+	"sort"
 	"strings"
 
 	"github.com/santyxswc/sink-php/internal/ir"
@@ -29,9 +31,15 @@ type unit struct {
 	// analyzed again when it changes.
 	dependents map[*unit]struct{}
 
-	// captured is the taint of the variables a closure takes from the
-	// scope that creates it.
+	// captured is the state the unit starts from when its code runs inside
+	// another scope: the variables a closure takes from the code that
+	// creates it, and for the top-level code of a file the variables of the
+	// code that includes it.
 	captured state
+
+	// exit is the state of the variables when the top-level code of a file
+	// ends, which is what the code that includes the file sees next.
+	exit state
 }
 
 // classInfo is one declaration of a class.
@@ -49,6 +57,9 @@ type program struct {
 	funcs   map[string][]*unit
 	classes map[string][]*classInfo
 	methods map[string][]*unit // every method with a name, whatever its class
+
+	paths       map[string]*ir.File // files by slash-separated path
+	sortedPaths []string
 
 	ancestors map[string][]string // memo of ancestorsOf
 }
@@ -74,8 +85,12 @@ func newProgram(files []*ir.File) *program {
 		classes:   map[string][]*classInfo{},
 		methods:   map[string][]*unit{},
 		ancestors: map[string][]string{},
+		paths:     make(map[string]*ir.File, len(files)),
 	}
 	for _, file := range files {
+		clean := path.Clean(file.Path)
+		p.paths[clean] = file
+		p.sortedPaths = append(p.sortedPaths, clean)
 		units := make([]*unit, len(file.Functions))
 		for i, fn := range file.Functions {
 			if len(fn.Blocks) == 0 {
@@ -104,6 +119,7 @@ func newProgram(files []*ir.File) *program {
 			p.classes[name] = append(p.classes[name], info)
 		}
 	}
+	sort.Strings(p.sortedPaths)
 	return p
 }
 

@@ -47,7 +47,12 @@ type analysis struct {
 	report   bool
 	sum      *summary
 	found    []finding
-	closures map[int]state // by index in file.Functions
+	closures map[int]state   // what the closures created here capture, by index in file.Functions
+	entries  map[*unit]state // what the files included here start from
+	exit     state           // top-level code: the variables when it ends
+
+	concats map[int]*ir.Instr // temporaries built by concatenation, for include paths
+	written map[string]bool   // top-level code: the variables it assigns
 }
 
 // newAnalysis prepares the analysis of a unit.
@@ -57,6 +62,7 @@ func newAnalysis(eng *Engine, u *unit) *analysis {
 		tempKeys:  make([]string, u.fn.NumTemps),
 		mergeKeys: make([]string, u.fn.NumMerge),
 		closures:  map[int]state{},
+		entries:   map[*unit]state{},
 		sum: &summary{
 			paramToReturn: make([]Kinds, len(u.fn.Params)),
 			paramToThis:   make([]Kinds, len(u.fn.Params)),
@@ -64,6 +70,9 @@ func newAnalysis(eng *Engine, u *unit) *analysis {
 		},
 	}
 	a.inferTypes()
+	if u.fn.Kind == ir.FuncMain {
+		a.findWrites()
+	}
 	return a
 }
 
@@ -116,7 +125,7 @@ func (a *analysis) run() {
 func (a *analysis) Entry() state {
 	st := state{}
 	switch a.fn.Kind {
-	case ir.FuncClosure, ir.FuncArrow:
+	case ir.FuncClosure, ir.FuncArrow, ir.FuncMain:
 		for k, c := range a.u.captured {
 			st[k] = c
 		}
@@ -301,7 +310,7 @@ func (a *analysis) read(e *env, v ir.Value, span ir.Span) fact {
 	}
 	if src := a.source(p); src != nil {
 		what := "`" + p.String() + "`"
-		return fact{{label: labelSource, kinds: src.Kinds, why: &Step{
+		return fact{{label: labelSource, from: origin{path: a.path, span: span}, kinds: src.Kinds, why: &Step{
 			Path: a.path, Span: span, Text: "user input enters through " + what, What: what,
 		}}}
 	}
@@ -421,12 +430,15 @@ func (a *analysis) instr(e *env, in *ir.Instr) {
 
 	case ir.OpInclude:
 		a.checkSinks(in, matchKey{MatchConstruct, in.Name}, nil, a.facts(e, in), "`"+in.Name+"`", 0)
+		a.include(e, in)
 		a.setDst(e, in, nil)
 
 	case ir.OpGlobal:
-		// What a global holds is not known here.
+		// The variable is the one of the global scope: it holds whatever
+		// some script left there.
 		if in.Dst != nil {
-			e.set(a.key(*in.Dst), cell{})
+			a.eng.globalReaders[a.u] = struct{}{}
+			e.set(a.key(*in.Dst), a.eng.globals[a.key(*in.Dst)])
 		}
 
 	case ir.OpStatic:
@@ -633,6 +645,9 @@ func (a *analysis) terminator(e *env, t *ir.Terminator) {
 	if t.Kind != ir.TermReturn && t.Kind != ir.TermThrow {
 		return
 	}
+	if t.Kind == ir.TermReturn && a.fn.Kind == ir.FuncMain {
+		a.exit, _ = joinStates(a.exit, a.leaves(e.m))
+	}
 	if t.Kind == ir.TermReturn && t.Value != nil {
 		a.returns(a.read(e, t.Value, t.Span))
 	}
@@ -683,8 +698,8 @@ func traceOf(s *Step) []domain.TraceStep {
 	return out
 }
 
-// origin returns what the first step of a chain says the data came from.
-func origin(s *Step) string {
+// sourceOf returns what the first step of a chain says the data came from.
+func sourceOf(s *Step) string {
 	for s != nil && s.Prev != nil {
 		s = s.Prev
 	}
@@ -802,8 +817,8 @@ func (a *analysis) hit(span ir.Span, f fact, kind Kinds, desc string) {
 	}
 	loc := a.loc(span)
 	last := domain.TraceStep{Location: loc, Message: "reaches " + desc}
-	for _, label := range f.labels() {
-		if it, ok := f.find(label, kind); ok {
+	for _, it := range f {
+		if it.kinds&kind != 0 {
 			a.reach(it, sinkReach{kind: kind, loc: loc, desc: desc, steps: append(traceOf(it.why), last)})
 		}
 	}
@@ -820,7 +835,7 @@ func (a *analysis) reach(it item, r sinkReach) {
 			return
 		}
 		msg := "Untrusted data reaches " + r.desc
-		if from := origin(it.why); from != "" {
+		if from := sourceOf(it.why); from != "" {
 			msg = fmt.Sprintf("Untrusted data from %s reaches %s", from, r.desc)
 		}
 		a.found = append(a.found, finding{rule: rule, loc: r.loc, msg: msg, trace: r.steps})
@@ -850,9 +865,8 @@ func (a *analysis) through(span ir.Span, f fact, sinks []sinkReach, desc string,
 	}
 	pass := domain.TraceStep{Location: a.loc(span), Message: "passed to `" + desc + "`"}
 	for _, r := range sinks {
-		for _, label := range f.labels() {
-			it, ok := f.find(label, r.kind)
-			if !ok {
+		for _, it := range f {
+			if it.kinds&r.kind == 0 {
 				continue
 			}
 			*reached |= r.kind
@@ -1041,7 +1055,7 @@ func (a *analysis) model(e *env, in *ir.Instr, k matchKey, class string, args []
 		}
 		matched = true
 		what := "`" + desc + "`"
-		out = join(out, fact{{label: labelSource, kinds: s.Kinds, why: &Step{
+		out = join(out, fact{{label: labelSource, from: origin{path: a.path, span: in.Span}, kinds: s.Kinds, why: &Step{
 			Path: a.path, Span: in.Span, Text: "user input is returned by " + what, What: what,
 		}}})
 	}
