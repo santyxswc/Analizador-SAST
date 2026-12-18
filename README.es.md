@@ -16,6 +16,13 @@ Para compilar necesitas Go y un compilador de C, porque el parser se enlaza con 
 $ go build -o sink-php ./cmd/sink-php
 ```
 
+Las versiones posteriores a la v0.2.0 traen además un binario para Linux x86-64, construido por el flujo de publicación, con su SHA-256, una lista de materiales CycloneDX y atestaciones firmadas de ambos. Para comprobar una descarga contra el flujo que la construyó:
+
+```console
+$ sha256sum --check --ignore-missing checksums.txt
+$ gh attestation verify sink-php_<versión>_linux_amd64.tar.gz --repo santyxswc/sink-php
+```
+
 Toma un archivo pequeño, `demo.php`:
 
 ```php
