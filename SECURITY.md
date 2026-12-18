@@ -1,0 +1,28 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub: open the repository's **Security** tab, choose **Report a vulnerability** and fill in the form. Do not open a public issue or pull request for a security problem.
+
+Include the sink-php version or commit, how you ran it, and a minimal input that reproduces the problem. A crashing PHP file or rule file is the best report.
+
+This is a personal project maintained on a best-effort basis. You will get an acknowledgement within 7 days. Fix timelines depend on severity and complexity, and I will keep you informed in the private advisory.
+
+## Supported versions
+
+sink-php is pre-1.0. Only the latest release, and the current `main` branch, receive security fixes.
+
+## Scope
+
+In scope:
+
+- Crashes, hangs or unbounded resource use (memory, CPU, disk) when scanning malicious or malformed PHP input.
+- Escape-sequence or control-character injection into terminal output, for example through file names or source snippets in reports.
+- Path traversal or reads outside the scanned directory through a crafted repository, such as symbolic links.
+- Malicious rule files that cause code execution, file access outside the intended paths, or the problems listed above.
+
+Out of scope:
+
+- False negatives and false positives of the analysis. These are ordinary bugs; please open a normal issue.
+- Vulnerabilities in the PHP code that sink-php is scanning.
+- Issues that need an attacker to already control the machine or the command line running sink-php.
