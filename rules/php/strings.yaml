@@ -1,0 +1,317 @@
+# Standard library functions whose result carries no attacker-controlled text,
+# and functions where only some arguments reach the result.
+#
+# A function with no model here passes taint from every argument to its
+# return value. That is engine policy (ADR 0003), so a propagator is only
+# written when fewer arguments carry data than that default assumes.
+
+version: 1
+
+sanitizers:
+  # Casts and numeric results.
+  - id: php.intval
+    function: intval
+    removes: all
+  - id: php.floatval
+    function: floatval
+    removes: all
+  - id: php.doubleval
+    function: doubleval
+    removes: all
+  - id: php.boolval
+    function: boolval
+    removes: all
+  - id: php.abs
+    function: abs
+    removes: all
+  - id: php.round
+    function: round
+    removes: all
+  - id: php.floor
+    function: floor
+    removes: all
+  - id: php.ceil
+    function: ceil
+    removes: all
+  - id: php.number-format.number
+    function: number_format
+    from: arg[0]
+    removes: all
+  - id: php.number-format.decimals
+    function: number_format
+    from: arg[1]
+    removes: all
+
+  # Lengths, counts and comparisons.
+  - id: php.count
+    function: count
+    removes: all
+  - id: php.sizeof
+    function: sizeof
+    removes: all
+  - id: php.strlen
+    function: strlen
+    removes: all
+  - id: php.mb-strlen
+    function: mb_strlen
+    removes: all
+  - id: php.strcmp
+    function: strcmp
+    removes: all
+  - id: php.strcasecmp
+    function: strcasecmp
+    removes: all
+  - id: php.strpos
+    function: strpos
+    removes: all
+  - id: php.stripos
+    function: stripos
+    removes: all
+  - id: php.strrpos
+    function: strrpos
+    removes: all
+
+  # Predicates: the result is a boolean or a match count.
+  - id: php.is-numeric
+    function: is_numeric
+    removes: all
+  - id: php.is-int
+    function: is_int
+    removes: all
+  - id: php.is-string
+    function: is_string
+    removes: all
+  - id: php.is-array
+    function: is_array
+    removes: all
+  - id: php.is-null
+    function: is_null
+    removes: all
+  - id: php.is-bool
+    function: is_bool
+    removes: all
+  - id: php.in-array
+    function: in_array
+    removes: all
+  - id: php.array-key-exists
+    function: array_key_exists
+    removes: all
+  - id: php.str-contains
+    function: str_contains
+    removes: all
+  - id: php.str-starts-with
+    function: str_starts_with
+    removes: all
+  - id: php.str-ends-with
+    function: str_ends_with
+    removes: all
+  - id: php.preg-match
+    function: preg_match
+    removes: all
+  - id: php.preg-match-all
+    function: preg_match_all
+    removes: all
+  - id: php.ctype-digit
+    function: ctype_digit
+    removes: all
+  - id: php.ctype-alnum
+    function: ctype_alnum
+    removes: all
+  - id: php.ctype-alpha
+    function: ctype_alpha
+    removes: all
+
+  # Hashes and encodings into a fixed alphabet.
+  - id: php.md5
+    function: md5
+    removes: all
+  - id: php.sha1
+    function: sha1
+    removes: all
+  - id: php.hash
+    function: hash
+    removes: all
+  - id: php.crc32
+    function: crc32
+    removes: all
+  - id: php.bin2hex
+    function: bin2hex
+    removes: all
+  - id: php.base64-encode
+    function: base64_encode
+    removes: all
+  - id: php.password-hash
+    function: password_hash
+    removes: all
+  - id: php.password-verify
+    function: password_verify
+    removes: all
+  - id: php.hash-hmac
+    function: hash_hmac
+    removes: all
+
+  # Time, random numbers and base conversion.
+  - id: php.strtotime
+    function: strtotime
+    removes: all
+  - id: php.time
+    function: time
+    removes: all
+  - id: php.mktime
+    function: mktime
+    removes: all
+  - id: php.rand
+    function: rand
+    removes: all
+  - id: php.mt-rand
+    function: mt_rand
+    removes: all
+  - id: php.random-int
+    function: random_int
+    removes: all
+  - id: php.ord
+    function: ord
+    removes: all
+  - id: php.hexdec
+    function: hexdec
+    removes: all
+  - id: php.bindec
+    function: bindec
+    removes: all
+  - id: php.octdec
+    function: octdec
+    removes: all
+
+propagators:
+  # Only the subject comes back; the other arguments are lengths, character
+  # lists or flags.
+  - id: php.trim
+    function: trim
+    from: arg[0]
+  - id: php.ltrim
+    function: ltrim
+    from: arg[0]
+  - id: php.rtrim
+    function: rtrim
+    from: arg[0]
+  - id: php.chop
+    function: chop
+    from: arg[0]
+  - id: php.ucwords
+    function: ucwords
+    from: arg[0]
+  - id: php.mb-strtolower
+    function: mb_strtolower
+    from: arg[0]
+  - id: php.mb-strtoupper
+    function: mb_strtoupper
+    from: arg[0]
+  - id: php.substr
+    function: substr
+    from: arg[0]
+  - id: php.mb-substr
+    function: mb_substr
+    from: arg[0]
+  - id: php.wordwrap.arg0
+    function: wordwrap
+    from: arg[0]
+  - id: php.wordwrap.arg2
+    function: wordwrap
+    from: arg[2]
+  - id: php.nl2br
+    function: nl2br
+    from: arg[0]
+  - id: php.str-repeat
+    function: str_repeat
+    from: arg[0]
+  - id: php.strstr
+    function: strstr
+    from: arg[0]
+  - id: php.strrchr
+    function: strrchr
+    from: arg[0]
+  - id: php.mb-convert-encoding
+    function: mb_convert_encoding
+    from: arg[0]
+
+  # Padding: the subject and the pad string.
+  - id: php.str-pad.arg0
+    function: str_pad
+    from: arg[0]
+  - id: php.str-pad.arg2
+    function: str_pad
+    from: arg[2]
+
+  # The separators of number_format are copied into the result.
+  - id: php.number-format.arg2
+    function: number_format
+    from: arg[2]
+  - id: php.number-format.arg3
+    function: number_format
+    from: arg[3]
+
+  # Replacement: the replacement and the subject, not the search pattern.
+  - id: php.str-replace.arg1
+    function: str_replace
+    from: arg[1]
+  - id: php.str-replace.arg2
+    function: str_replace
+    from: arg[2]
+  - id: php.str-ireplace.arg1
+    function: str_ireplace
+    from: arg[1]
+  - id: php.str-ireplace.arg2
+    function: str_ireplace
+    from: arg[2]
+  - id: php.preg-replace.arg1
+    function: preg_replace
+    from: arg[1]
+  - id: php.preg-replace.arg2
+    function: preg_replace
+    from: arg[2]
+  - id: php.substr-replace.arg0
+    function: substr_replace
+    from: arg[0]
+  - id: php.substr-replace.arg1
+    function: substr_replace
+    from: arg[1]
+
+  # Splitting, decoding and conversion of a single data argument.
+  - id: php.explode
+    function: explode
+    from: arg[1]
+  - id: php.iconv
+    function: iconv
+    from: arg[2]
+  - id: php.json-decode
+    function: json_decode
+    from: arg[0]
+  - id: php.unserialize
+    function: unserialize
+    from: arg[0]
+  - id: php.base64-decode
+    function: base64_decode
+    from: arg[0]
+  - id: php.urldecode
+    function: urldecode
+    from: arg[0]
+  - id: php.html-entity-decode
+    function: html_entity_decode
+    from: arg[0]
+  - id: php.htmlspecialchars-decode
+    function: htmlspecialchars_decode
+    from: arg[0]
+  - id: php.stripslashes
+    function: stripslashes
+    from: arg[0]
+
+  # Arrays: the elements come from one argument.
+  - id: php.array-slice
+    function: array_slice
+    from: arg[0]
+  - id: php.array-filter
+    function: array_filter
+    from: arg[0]
+  - id: php.array-map
+    function: array_map
+    from: arg[1]

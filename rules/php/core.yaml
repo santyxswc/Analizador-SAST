@@ -1,0 +1,80 @@
+# Default PHP pack: taint kinds, finding rules and sources.
+#
+# Format (ADR 0003). Every file of a pack starts with "version: 1" and may hold
+# any of these sections; all files of a pack are merged, and kinds and rules
+# declared here are used by the other files.
+#
+#   kinds:        id, description
+#   rules:        id, kind, cwe ("CWE-<n>"), security-severity (quoted decimal,
+#                 0.0 to 10.0), message (one-line summary of a finding), help
+#                 (remediation, Markdown), and optionally name (short title,
+#                 defaults to message), description (longer explanation,
+#                 defaults to message), precision (very-high, high, medium,
+#                 low; default high) and level (error, warning, note; default
+#                 error). At most one rule per kind.
+#   sources:      id, then variable (one name or a list, with "$") or a call
+#                 matcher whose return value is tainted; optional kinds
+#                 ("all" or a list, default all).
+#   sinks:        id, a matcher, arg (zero-based index or "all"), kind, and
+#                 optionally param (the parameter name, for named arguments).
+#   sanitizers:   id, a matcher, removes ("all" or a list of kinds), from
+#                 (default arg[*]) and to (default return).
+#   propagators:  id, a matcher, from, and to (default return).
+#
+# A matcher is exactly one of:
+#   function: name
+#   method: { class: Name, name: method }   plus optional unknown-receiver: match
+#   construct: echo | print | exit | eval | include | include_once | require |
+#              require_once | shell_exec
+#
+# Positions are arg[N], arg[*], receiver and return. Names match the way PHP
+# resolves them: case-insensitive, leading backslash ignored.
+
+version: 1
+
+kinds:
+  - id: sql
+    description: Reaches a SQL interpreter as query text
+  - id: html
+    description: Reaches an HTML response without escaping
+
+rules:
+  - id: php/sql-injection
+    kind: sql
+    name: SQL injection
+    message: Request data is used to build a SQL query
+    description: >-
+      A value taken from the HTTP request becomes part of the text of a SQL
+      query. An attacker can change the meaning of the query to read, modify
+      or delete data the application did not mean to expose.
+    help: >-
+      Pass the value as a bound parameter of a prepared statement, for example
+      `$stmt = $pdo->prepare('SELECT * FROM users WHERE id = ?');
+      $stmt->execute([$id]);`, instead of building the query string. For a
+      numeric identifier, casting with `(int)` before use is also safe.
+    cwe: CWE-89
+    security-severity: "8.8"
+    precision: high
+    level: error
+
+  - id: php/reflected-xss
+    kind: html
+    name: Reflected cross-site scripting
+    message: Request data is written to the HTML response without escaping
+    description: >-
+      A value taken from the HTTP request is written to the response without
+      escaping. An attacker can craft a link that makes the page run their
+      JavaScript in the browser of whoever opens it.
+    help: >-
+      Escape the value for the HTML context where it is written, for example
+      `htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')`, or use a
+      template engine that escapes by default, such as Blade's `{{ }}`.
+    cwe: CWE-79
+    security-severity: "6.1"
+    precision: high
+    level: error
+
+sources:
+  # Request superglobals an attacker controls directly.
+  - id: php.superglobals
+    variable: [$_GET, $_POST, $_REQUEST, $_COOKIE]

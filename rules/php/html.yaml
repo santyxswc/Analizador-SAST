@@ -1,0 +1,57 @@
+# HTML: what writes to the response body, and the escaping functions that
+# clear the html kind.
+
+version: 1
+
+sinks:
+  # Language constructs that write their operands to the output.
+  - id: php.echo
+    construct: echo
+    arg: all
+    kind: html
+  - id: php.print
+    construct: print
+    arg: all
+    kind: html
+  - id: php.exit
+    construct: exit
+    arg: all
+    kind: html
+
+  # Functions that write formatted output.
+  - id: php.printf
+    function: printf
+    arg: all
+    kind: html
+  - id: php.vprintf
+    function: vprintf
+    arg: all
+    kind: html
+  - id: php.print-r
+    function: print_r
+    arg: 0
+    kind: html
+
+sanitizers:
+  # HTML escaping. Flags and encoding are not considered (ADR 0003): a call
+  # with ENT_NOQUOTES is treated as safe too.
+  - id: php.htmlspecialchars
+    function: htmlspecialchars
+    from: arg[0]
+    removes: [html]
+  - id: php.htmlentities
+    function: htmlentities
+    from: arg[0]
+    removes: [html]
+  - id: php.strip-tags
+    function: strip_tags
+    from: arg[0]
+    removes: [html]
+
+  # URL encoding leaves no character that is special in HTML text.
+  - id: php.urlencode
+    function: urlencode
+    removes: [html]
+  - id: php.rawurlencode
+    function: rawurlencode
+    removes: [html]
