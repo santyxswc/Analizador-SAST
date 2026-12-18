@@ -8,42 +8,62 @@
 package phpfrontend
 
 import (
-	"unicode/utf8"
-
 	ts "github.com/tree-sitter/go-tree-sitter"
 
 	"github.com/santyxswc/sink-php/internal/domain"
 	"github.com/santyxswc/sink-php/internal/ir"
 )
 
-// positioner converts byte offsets to positions. Lowering asks for positions
-// mostly from left to right, so it remembers the last answer and counts code
-// points only from there. Without the cache a minified file, one line of a
-// megabyte, would cost quadratic time.
+// markStep is the distance in bytes between two entries of the table of a
+// positioner.
+const markStep = 256
+
+// positioner converts byte offsets to positions. A column is a count of
+// code points, and counting them from the start of the line at every
+// question would cost quadratic time on a minified file, one line of a
+// megabyte. The positioner counts the file once instead, keeps the count at
+// every markStep bytes, and answers each question from the nearest entry.
 type positioner struct {
-	src       []byte
-	lineStart uint // offset of the first byte of the cached line
-	offset    uint // offset the cached count refers to
-	runes     int  // code points between lineStart and offset
-	valid     bool
+	src   []byte
+	marks []int // marks[i] is the number of code points that start in src[:i*markStep]
+}
+
+// starts counts the code points that start in b: every byte that is not a
+// continuation byte. Unlike utf8.RuneCount, the count of a text is the sum
+// of the counts of its pieces wherever it is cut.
+func starts(b []byte) int {
+	n := 0
+	for _, c := range b {
+		if c&0xC0 != 0x80 {
+			n++
+		}
+	}
+	return n
+}
+
+// before returns the number of code points that start before an offset.
+func (p *positioner) before(offset uint) int {
+	if p.marks == nil {
+		p.marks = make([]int, 0, len(p.src)/markStep+1)
+		n := 0
+		for at := 0; ; at += markStep {
+			p.marks = append(p.marks, n)
+			if at+markStep > len(p.src) {
+				break
+			}
+			n += starts(p.src[at : at+markStep])
+		}
+	}
+	i := offset / markStep
+	return p.marks[i] + starts(p.src[i*markStep:offset])
 }
 
 func (p *positioner) position(offset uint, point ts.Point) domain.Position {
-	size := uint(len(p.src))
-	offset = min(offset, size)
+	offset = min(offset, uint(len(p.src)))
 	start := offset - min(point.Column, offset)
-
-	var runes int
-	if p.valid && p.lineStart == start && offset >= p.offset {
-		runes = p.runes + utf8.RuneCount(p.src[p.offset:offset])
-	} else {
-		runes = utf8.RuneCount(p.src[start:offset])
-	}
-	p.lineStart, p.offset, p.runes, p.valid = start, offset, runes, true
-
 	return domain.Position{
 		Line:   int(point.Row) + 1, // #nosec G115 -- bounded by the file size limit
-		Column: runes + 1,
+		Column: p.before(offset) - p.before(start) + 1,
 	}
 }
 
