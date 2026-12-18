@@ -40,7 +40,7 @@ func analyze(t testing.TB, sources ...string) []domain.Finding {
 		t.Fatal(err)
 	}
 	defer worker.Close()
-	model, err := rules.WithLaravel()
+	model, err := rules.Builtin()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -80,7 +80,49 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	root.SetVersionTemplate("sink-php {{.Version}}\n")
 	root.AddCommand(newScanCommand(stdout, stderr))
 	root.AddCommand(newDumpCommand(stdout))
+	root.AddCommand(newRulesCommand(stdout))
 	return root
+}
+
+// newRulesCommand builds "rules validate" and "rules list".
+func newRulesCommand(stdout io.Writer) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "rules",
+		Short: "Work with rule files",
+	}
+	cmd.AddCommand(
+		&cobra.Command{
+			Use:   "validate [dir...]",
+			Short: "Check rule files together with the built-in ones",
+			Long: "Load the rule files in the given directories on top of the built-in rules and\n" +
+				"report the first problem as file:line:column. The checks are the ones a scan runs.",
+			RunE: func(_ *cobra.Command, args []string) error {
+				model, err := rules.Builtin(args...)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(stdout, "ok: %d kinds, %d rules, %d sources, %d sinks, %d sanitizers and propagators\n",
+					len(model.KindNames), len(model.Rules), len(model.Sources), len(model.Sinks), len(model.Flows))
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:   "list",
+			Short: "List the rules a scan can report",
+			Args:  cobra.NoArgs,
+			RunE: func(*cobra.Command, []string) error {
+				model, err := rules.Builtin()
+				if err != nil {
+					return err
+				}
+				for _, r := range model.Rules {
+					fmt.Fprintf(stdout, "%-32s CWE-%-4d %s\n", r.ID, r.CWE, r.Name)
+				}
+				return nil
+			},
+		},
+	)
+	return cmd
 }
 
 // newDumpCommand builds "dump ir" and "dump cfg", which print the
@@ -142,10 +184,11 @@ func lowerFile(ctx context.Context, path string) (*ir.File, error) {
 
 func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 	var (
-		format  string
-		output  string
-		stats   bool
-		workers int
+		format   string
+		output   string
+		stats    bool
+		workers  int
+		ruleDirs []string
 	)
 	cmd := &cobra.Command{
 		Use:   "scan <path>",
@@ -172,9 +215,9 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			model, err := rules.WithLaravel()
+			model, err := rules.Builtin(ruleDirs...)
 			if err != nil {
-				return fmt.Errorf("load the built-in rules: %w", err)
+				return fmt.Errorf("load the rules: %w", err)
 			}
 			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: workers, Model: model}
 			result, err := scanner.Scan(cmd.Context(), filepath.Clean(args[0]))
@@ -199,6 +242,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&format, "format", "text", "output format: text or sarif")
 	cmd.Flags().StringVarP(&output, "output", "o", "", "write the report to this file instead of standard output")
 	cmd.Flags().BoolVar(&stats, "stats", false, "print parse statistics to standard error")
+	cmd.Flags().StringArrayVar(&ruleDirs, "rules", nil, "directory with more rule files, added to the built-in ones (repeatable)")
 	cmd.Flags().IntVar(&workers, "workers", runtime.GOMAXPROCS(0), "number of files analyzed in parallel")
 	return cmd
 }

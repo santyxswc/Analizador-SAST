@@ -42,7 +42,7 @@ func TestGoldenCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, err := rules.WithLaravel()
+	model, err := rules.Builtin()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,5 +242,49 @@ func TestDumpCommands(t *testing.T) {
 
 	if code, _, _ := runCLI(t, "dump", "ir", filepath.Join(t.TempDir(), "nope.php")); code != exitError {
 		t.Errorf("dump of a missing file: exit code %d, want %d", code, exitError)
+	}
+}
+
+func TestRulesCommands(t *testing.T) {
+	code, out, stderr := runCLI(t, "rules", "list")
+	if code != exitClean || !strings.Contains(out, "php/sql-injection") || !strings.Contains(out, "CWE-89") {
+		t.Errorf("rules list: exit code %d, output %q, stderr %q", code, out, stderr)
+	}
+	if code, out, _ := runCLI(t, "rules", "validate"); code != exitClean || !strings.HasPrefix(out, "ok: ") {
+		t.Errorf("rules validate: exit code %d, output %q", code, out)
+	}
+
+	// A project adds a sink of its own and a scan uses it.
+	dir := t.TempDir()
+	pack := "version: 1\nsinks:\n  - id: app.run-sql\n    function: run_sql\n    arg: 0\n    kind: sql\n"
+	if err := os.WriteFile(filepath.Join(dir, "app.yaml"), []byte(pack), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), "page.php")
+	if err := os.WriteFile(source, []byte("<?php\nrun_sql('SELECT ' . $_GET['c']);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runCLI(t, "scan", source); code != exitClean {
+		t.Errorf("without the pack: exit code %d, want %d", code, exitClean)
+	}
+	code, out, stderr = runCLI(t, "scan", "--rules", dir, source)
+	if code != exitFindings || !strings.Contains(out, "php/sql-injection") {
+		t.Errorf("with the pack: exit code %d, output %q, stderr %q", code, out, stderr)
+	}
+	if code, _, _ := runCLI(t, "rules", "validate", dir); code != exitClean {
+		t.Errorf("rules validate of a good pack: exit code %d", code)
+	}
+
+	// A broken pack is refused with its position.
+	bad := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bad, "bad.yaml"), []byte("version: 1\nsinks:\n  - id: x\n    function: f\n    arg: 0\n    kind: nope\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runCLI(t, "rules", "validate", bad)
+	if code != exitError || !strings.Contains(stderr, "bad.yaml:6:") {
+		t.Errorf("rules validate of a bad pack: exit code %d, stderr %q", code, stderr)
+	}
+	if code, _, _ := runCLI(t, "scan", "--rules", bad, source); code != exitError {
+		t.Errorf("scan with a bad pack: exit code %d, want %d", code, exitError)
 	}
 }

@@ -45,10 +45,15 @@ func Default() (*taint.Model, error) {
 	return load([]packDir{defaultPack()})
 }
 
-// WithLaravel loads the PHP pack together with the Laravel pack.
-func WithLaravel() (*taint.Model, error) {
-	laravel := packDir{fsys: rulepack.FS, dir: laravelPackDir, display: "rules/" + laravelPackDir}
-	m, err := load([]packDir{defaultPack(), laravel})
+// Builtin loads everything that ships with the tool, the PHP pack and the
+// Laravel pack, merged with the rule files in each of the extra directories
+// on disk. Identifiers must be unique across all of them.
+func Builtin(extra ...string) (*taint.Model, error) {
+	packs := []packDir{defaultPack(), {fsys: rulepack.FS, dir: laravelPackDir, display: "rules/" + laravelPackDir}}
+	for _, d := range extra {
+		packs = append(packs, packDir{fsys: os.DirFS(d), dir: ".", display: filepath.ToSlash(d)})
+	}
+	m, err := load(packs)
 	if err != nil {
 		return nil, err
 	}

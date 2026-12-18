@@ -8,12 +8,12 @@ package rules
 
 import "testing"
 
-func TestWithLaravel(t *testing.T) {
+func TestBuiltin(t *testing.T) {
 	base, err := Default()
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := WithLaravel()
+	m, err := Builtin()
 	if err != nil {
 		t.Fatal(err)
 	}
