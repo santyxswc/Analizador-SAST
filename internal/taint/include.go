@@ -113,6 +113,7 @@ func (a *analysis) includeTargets(in *ir.Instr) []*unit {
 	pattern.WriteString(`(^|/)`)
 	fixed := ""
 	ending := "" // the constant text every match ends with, if any
+	inside := "" // the longest constant text every match holds
 	for i, p := range parts {
 		switch {
 		case !p.known:
@@ -131,6 +132,9 @@ func (a *analysis) includeTargets(in *ir.Instr) []*unit {
 			ending += p.text
 			pattern.WriteString(regexp.QuoteMeta(p.text))
 		}
+		if len(ending) > len(inside) {
+			inside = ending
+		}
 	}
 	pattern.WriteString(`$`)
 	literal := len(parts) == 1
@@ -141,7 +145,7 @@ func (a *analysis) includeTargets(in *ir.Instr) []*unit {
 	// pattern costs a pass over every path: the answer is kept.
 	matches, seen := a.eng.patterns[pattern.String()]
 	if !seen {
-		matches = matchPaths(prog, pattern.String(), ending)
+		matches = matchPaths(prog, pattern.String(), ending, inside)
 		a.eng.patterns[pattern.String()] = matches
 	}
 	for _, file := range matches {
@@ -156,16 +160,17 @@ func (a *analysis) includeTargets(in *ir.Instr) []*unit {
 // matchPaths returns the files whose path matches a pattern, in path
 // order. It stops past the number of targets an include may have, since
 // such an answer is thrown away. ending is the constant text the pattern
-// ends with: a path must end with it too, which is cheaper to check than
-// the pattern.
-func matchPaths(prog *program, pattern, ending string) []*ir.File {
+// ends with and inside the longest constant text in it: a path must end
+// with the one and hold the other, which is cheaper to check than the
+// pattern.
+func matchPaths(prog *program, pattern, ending, inside string) []*ir.File {
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil
 	}
 	var files []*ir.File
 	for _, p := range prog.sortedPaths {
-		if !strings.HasSuffix(p, ending) {
+		if !strings.HasSuffix(p, ending) || !strings.Contains(p, inside) {
 			continue
 		}
 		if re.MatchString(p) {

@@ -43,6 +43,14 @@ type Stopper interface {
 	Stops(block *ir.Block) bool
 }
 
+// Limiter is an optional part of an analysis that keeps count of the room
+// its states take. Once it says the room is used up, Solve stops and
+// returns what it has with an error, as it does when the states do not
+// settle.
+type Limiter interface {
+	Exhausted() bool
+}
+
 // Refiner is an optional part of an analysis that learns from the way out
 // of a block: on the edge to the successor with index succ in the block's
 // terminator, the state is what Refine returns instead of the state after
@@ -76,6 +84,7 @@ func Solve[F any](fn *ir.Function, a Analysis[F]) (in []F, reached []bool, err e
 	// around loops.
 	refiner, _ := a.(Refiner[F])
 	stopper, _ := a.(Stopper)
+	limiter, _ := a.(Limiter)
 	pending := &blockQueue{queued: make([]bool, n)}
 	in[0], reached[0] = a.Entry(), true
 	pending.add(0)
@@ -85,6 +94,9 @@ func Solve[F any](fn *ir.Function, a Analysis[F]) (in []F, reached []bool, err e
 		id := pending.next()
 		if visits++; visits > maxVisitsPerBlock*n {
 			return in, reached, fmt.Errorf("dataflow did not converge on %s after %d block visits", fn.Name, visits)
+		}
+		if limiter != nil && limiter.Exhausted() {
+			return in, reached, fmt.Errorf("the states of %s take too much room after %d block visits", fn.Name, visits)
 		}
 		block := fn.Blocks[id]
 		out := a.Transfer(block, in[id])

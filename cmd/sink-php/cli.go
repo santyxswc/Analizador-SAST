@@ -340,6 +340,9 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 						n++
 					}
 				}
+				if t := result.Stats.Taint; t.NotSolved+t.NotSettled > 0 {
+					fmt.Fprintf(stderr, "sink-php: the analysis of %d functions was cut short; their findings may be incomplete\n", t.NotSolved+t.NotSettled)
+				}
 				if n > 0 {
 					fmt.Fprintf(stderr, "sink-php: %d paths were skipped or analyzed only in part; run with --stats to list them\n", n)
 				}

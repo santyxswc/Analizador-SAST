@@ -32,11 +32,12 @@ const maxCandidates = 3
 // analysis is the taint analysis of one function. It implements
 // dataflow.Analysis over states.
 type analysis struct {
-	eng  *Engine
-	u    *unit
-	fn   *ir.Function
-	path string
-	all  Kinds
+	eng    *Engine
+	u      *unit
+	fn     *ir.Function
+	path   string
+	all    Kinds
+	copied int // entries of the states copied so far, at joins and at the first write of a block
 
 	varTypes  map[string]string // class of the variables that only ever hold one class
 	tempTypes map[int]string    // class of the temporaries assigned by "new"
@@ -169,13 +170,35 @@ func (a *analysis) Entry() state {
 }
 
 // Join merges two states.
-func (a *analysis) Join(current, incoming state) (state, bool) { return joinStates(current, incoming) }
+func (a *analysis) Join(current, incoming state) (state, bool) {
+	merged, changed := joinStates(current, incoming)
+	if changed {
+		a.copied += len(merged)
+	}
+	return merged, changed
+}
+
+// maxStateEntries bounds the entries of the states that the solver copies
+// while it analyzes one function. Every block has a state with an entry
+// for each variable that is live there, so a function with thousands of
+// branches over thousands of variables needs room for their product: a
+// file of 177 KB could ask for 9 GB. In the programs measured, the function
+// that copies most is the top-level code of a page with many includes:
+// about 460000 entries in Admidio, 230000 in TorrentPier, 11000 in the
+// Laravel framework.
+const maxStateEntries = 2 << 20
+
+// Exhausted reports whether the analysis of the function used up its room.
+func (a *analysis) Exhausted() bool { return a.copied > maxStateEntries }
 
 // Transfer returns the state after a block.
 func (a *analysis) Transfer(block *ir.Block, in state) state {
 	e := &env{m: in}
 	for i := range block.Instrs {
 		a.instr(e, &block.Instrs[i])
+	}
+	if e.owned {
+		a.copied += len(e.m)
 	}
 	return e.m
 }

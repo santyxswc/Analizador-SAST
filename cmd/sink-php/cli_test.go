@@ -11,9 +11,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -471,6 +473,32 @@ func TestHardening(t *testing.T) {
 			if !strings.Contains(stderr.String(), want) {
 				t.Errorf("--stats does not list %q:\n%s", want, stderr.String())
 			}
+		}
+	})
+
+	t.Run("a function that needs too much room is cut short", func(t *testing.T) {
+		// A state entry for each pair of branch and variable: 3000 of
+		// each would take gigabytes.
+		var src strings.Builder
+		src.WriteString("<?php $v = $_GET['x']; while ($c) {")
+		for i := range 3000 {
+			fmt.Fprintf(&src, " if ($c%d) { $v%d = $v; } else { $v = $v%d; }", i, i, i)
+		}
+		src.WriteString(" } echo $v;\n")
+		big := filepath.Join(t.TempDir(), "big.php")
+		if err := os.WriteFile(big, []byte(src.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		var stdout, stderr bytes.Buffer
+		run(context.Background(), []string{"scan", big}, &stdout, &stderr)
+		runtime.ReadMemStats(&after)
+		if !strings.Contains(stderr.String(), "the analysis of 1 functions was cut short") {
+			t.Errorf("no warning on standard error: %q", stderr.String())
+		}
+		if grown := (after.TotalAlloc - before.TotalAlloc) >> 20; grown > 2048 {
+			t.Errorf("the scan allocated %d MB", grown)
 		}
 	})
 
