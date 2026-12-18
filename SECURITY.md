@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities privately through GitHub: open the repository's **Security** tab, choose **Report a vulnerability** and fill in the form. Do not open a public issue or pull request for a security problem.
+Please report vulnerabilities privately through GitHub with the [report form](https://github.com/santyxswc/sink-php/security/advisories/new) (the repository's **Security** tab, **Report a vulnerability**). Do not open a public issue or pull request for a security problem.
 
 Include the sink-php version or commit, how you ran it, and a minimal input that reproduces the problem. A crashing PHP file or rule file is the best report.
 
@@ -13,6 +13,8 @@ This is a personal project maintained on a best-effort basis. You will get an ac
 sink-php is pre-1.0. Only the latest release, and the current `main` branch, receive security fixes.
 
 ## Scope
+
+What the tool does with input it does not trust, and the gaps that are known, is described in the [threat model](https://github.com/santyxswc/sink-php/blob/main/docs/threat-model.md).
 
 In scope:
 
