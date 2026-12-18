@@ -8,6 +8,7 @@
 package taint
 
 import (
+	"context"
 	"sort"
 
 	"github.com/santyxswc/sink-php/internal/domain"
@@ -121,6 +122,7 @@ type Stats struct {
 
 // Engine runs the taint analysis of one program against one model.
 type Engine struct {
+	ctx   context.Context // a cancelled scan stops between two functions
 	model *Model
 	prog  *program
 
@@ -135,6 +137,7 @@ type Engine struct {
 	classes     map[string]bool     // classes the model names
 
 	includes map[*ir.Instr][]*unit // resolved include statements
+	patterns map[string][]*ir.File // files matching an include pattern
 
 	// globals is what the variables of the global scope may hold when the
 	// top-level code of any file ends. It is what "global $x" reads in a
@@ -155,8 +158,9 @@ const maxRunsPerUnit = 48
 
 // Analyze runs the analysis over the files and returns the findings in a
 // stable order: by file, position and rule.
-func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
+func Analyze(ctx context.Context, model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 	eng := &Engine{
+		ctx:         ctx,
 		model:       model,
 		prog:        newProgram(files),
 		sourceVars:  map[string][]*Source{},
@@ -170,6 +174,7 @@ func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 		classes:     map[string]bool{},
 
 		includes:      map[*ir.Instr][]*unit{},
+		patterns:      map[string][]*ir.File{},
 		globalReaders: map[*unit]struct{}{},
 	}
 	key := func(m Matcher) matchKey {
@@ -239,7 +244,7 @@ func (eng *Engine) run() {
 		}
 	}
 
-	for len(queue) > 0 {
+	for len(queue) > 0 && eng.ctx.Err() == nil {
 		u := queue[0]
 		queue = queue[1:]
 		queued[u.id] = false
