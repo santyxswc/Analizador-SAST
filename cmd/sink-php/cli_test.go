@@ -327,3 +327,35 @@ func TestBaseline(t *testing.T) {
 		t.Errorf("missing baseline: exit code %d, want %d", code, exitError)
 	}
 }
+
+func TestFailOn(t *testing.T) {
+	dir := t.TempDir()
+	xss := filepath.Join(dir, "xss.php")   // severity 6.1
+	sqli := filepath.Join(dir, "sqli.php") // severity 8.8
+	if err := os.WriteFile(xss, []byte("<?php\necho $_GET['q'];\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sqli, []byte("<?php\nmysqli_query($db, 'SELECT ' . $_GET['q']);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		level string
+		file  string
+		want  int
+	}{
+		{"any", xss, exitFindings}, {"low", xss, exitFindings}, {"medium", xss, exitFindings},
+		{"high", xss, exitClean}, {"critical", xss, exitClean}, {"none", xss, exitClean},
+		{"high", sqli, exitFindings}, {"critical", sqli, exitClean}, {"none", sqli, exitClean},
+		{"severe", xss, exitError},
+	}
+	for _, tt := range tests {
+		code, out, _ := runCLI(t, "scan", "--fail-on", tt.level, tt.file)
+		if code != tt.want {
+			t.Errorf("--fail-on %s %s: exit code %d, want %d", tt.level, filepath.Base(tt.file), code, tt.want)
+		}
+		// The findings are reported whatever the exit status is.
+		if tt.want != exitError && !strings.Contains(out, "1 finding in") {
+			t.Errorf("--fail-on %s: the finding is missing from the report: %q", tt.level, out)
+		}
+	}
+}

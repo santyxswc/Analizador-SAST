@@ -18,16 +18,19 @@ inputs:
   upload:
     description: Upload the report to code scanning ("true" or "false"). Needs the security-events write permission.
     default: "true"
-  fail-on-findings:
-    description: Fail the step when the scan reports findings ("true" or "false").
-    default: "false"
+  fail-on:
+    description: >-
+      Fail the step when the scan reports a finding of at least this severity:
+      any, low, medium, high or critical. The default, none, never fails the
+      step: code scanning shows the findings.
+    default: none
 
 outputs:
   sarif:
     description: Path of the SARIF report.
     value: ${{ steps.scan.outputs.sarif }}
   findings:
-    description: '"true" when the scan reported findings.'
+    description: Number of findings in the report.
     value: ${{ steps.scan.outputs.findings }}
 
 runs:
@@ -54,22 +57,22 @@ runs:
         SCAN_PATH: ${{ inputs.path }}
         RULES_DIR: ${{ inputs.rules }}
         SARIF_FILE: ${{ inputs.sarif }}
-        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+        FAIL_ON: ${{ inputs.fail-on }}
       run: |
-        args=(scan --format sarif -o "${SARIF_FILE}" --stats)
+        args=(scan --format sarif -o "${SARIF_FILE}" --stats --fail-on "${FAIL_ON}")
         if [ -n "${RULES_DIR}" ]; then
           args+=(--rules "${RULES_DIR}")
         fi
         status=0
         "${RUNNER_TEMP}/sink-php" "${args[@]}" -- "${SCAN_PATH}" || status=$?
         echo "sarif=${SARIF_FILE}" >> "${GITHUB_OUTPUT}"
-        case "${status}" in
-          0) echo "findings=false" >> "${GITHUB_OUTPUT}" ;;
-          1) echo "findings=true" >> "${GITHUB_OUTPUT}" ;;
-          *) echo "::error::sink-php could not complete the scan"; exit "${status}" ;;
-        esac
-        if [ "${status}" = 1 ] && [ "${FAIL_ON_FINDINGS}" = "true" ]; then
-          echo "::error::sink-php reported findings"
+        if [ "${status}" -gt 1 ]; then
+          echo "::error::sink-php could not complete the scan"
+          exit "${status}"
+        fi
+        echo "findings=$(jq '[.runs[].results[]] | length' "${SARIF_FILE}")" >> "${GITHUB_OUTPUT}"
+        if [ "${status}" = 1 ]; then
+          echo "::error::sink-php reported findings of severity ${FAIL_ON} or higher"
           exit 1
         fi
 

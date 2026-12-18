@@ -12,11 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
+	"strconv"
 
 	"github.com/spf13/cobra"
 
@@ -83,6 +85,33 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(newDumpCommand(stdout))
 	root.AddCommand(newRulesCommand(stdout))
 	return root
+}
+
+// failThresholds maps the values of --fail-on to the lowest security
+// severity that makes a scan fail. The bands are the ones GitHub code
+// scanning uses for the same score: low above 0, medium from 4.0, high from
+// 7.0, critical from 9.0. "none" never fails.
+var failThresholds = map[string]float64{
+	"any": 0, "low": 0.1, "medium": 4.0, "high": 7.0, "critical": 9.0, "none": math.Inf(1),
+}
+
+// fails reports whether a result has a finding whose rule is at least as
+// severe as the threshold. A rule without a score counts for "any" only.
+func fails(result app.Result, threshold float64) bool {
+	severity := make(map[string]float64, len(result.Rules))
+	for _, rule := range result.Rules {
+		score, err := strconv.ParseFloat(rule.SecuritySeverity, 64)
+		if err != nil {
+			score = 0
+		}
+		severity[rule.ID] = score
+	}
+	for _, f := range result.Findings {
+		if severity[f.RuleID] >= threshold {
+			return true
+		}
+	}
+	return false
 }
 
 // startProfiles starts the profiles asked for and returns the function that
@@ -240,13 +269,16 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 		baseline string
 		cpuProf  string
 		memProf  string
+		failOn   string
 	)
 	cmd := &cobra.Command{
 		Use:   "scan <path>",
 		Short: "Scan a PHP file or a directory tree",
 		Long: "Scan a PHP file or every .php file under a directory.\n\n" +
 			"Exit status: 0 when nothing is reported, 1 when there are findings,\n" +
-			"2 on wrong usage or when the scan could not be completed.",
+			"2 on wrong usage or when the scan could not be completed. --fail-on\n" +
+			"limits status 1 to findings of at least a severity; every finding is\n" +
+			"reported either way.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var reporter app.Reporter
@@ -260,6 +292,10 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 			}
 			if workers < 1 {
 				return fmt.Errorf("--workers must be at least 1")
+			}
+			threshold, ok := failThresholds[failOn]
+			if !ok {
+				return fmt.Errorf("unknown severity %q for --fail-on: use any, low, medium, high, critical or none", failOn)
 			}
 			stopProfiles, err := startProfiles(cpuProf, memProf)
 			if err != nil {
@@ -295,7 +331,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 					return err
 				}
 			}
-			if len(result.Findings) > 0 {
+			if fails(result, threshold) {
 				return errFindings
 			}
 			return nil
@@ -305,6 +341,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVarP(&output, "output", "o", "", "write the report to this file instead of standard output")
 	cmd.Flags().BoolVar(&stats, "stats", false, "print parse statistics to standard error")
 	cmd.Flags().StringArrayVar(&ruleDirs, "rules", nil, "directory with more rule files, added to the built-in ones (repeatable)")
+	cmd.Flags().StringVar(&failOn, "fail-on", "any", "exit with status 1 only for findings of at least this severity: any, low, medium, high, critical or none")
 	cmd.Flags().StringVar(&baseline, "baseline", "", "SARIF report of an earlier scan: findings it already has are not reported")
 	cmd.Flags().StringVar(&cpuProf, "cpuprofile", "", "write a CPU profile of the scan to this file")
 	cmd.Flags().StringVar(&memProf, "memprofile", "", "write a heap profile to this file when the scan ends")
