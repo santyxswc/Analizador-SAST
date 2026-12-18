@@ -137,9 +137,6 @@ sanitizers:
   - id: php.bin2hex
     function: bin2hex
     removes: all
-  - id: php.base64-encode
-    function: base64_encode
-    removes: all
   - id: php.password-hash
     function: password_hash
     removes: all
@@ -181,6 +178,13 @@ sanitizers:
   - id: php.octdec
     function: octdec
     removes: all
+
+  # Base64 has no quote, space, "<" or shell metacharacter, but "/" and
+  # letters are enough for "//etc/passwd" or the name of a function, so the
+  # path, include and code kinds stay.
+  - id: php.base64-encode
+    function: base64_encode
+    removes: [sql, html, shell, unserialize]
 
 propagators:
   # Only the subject comes back; the other arguments are lengths, character

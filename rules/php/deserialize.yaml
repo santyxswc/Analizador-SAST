@@ -1,0 +1,21 @@
+# Deserialization: functions that can build objects of arbitrary classes from
+# a string. The result of unserialize stays tainted (see strings.yaml).
+
+version: 1
+
+sinks:
+  - id: php.unserialize.sink
+    function: unserialize
+    arg: 0
+    kind: unserialize
+  # yaml_parse builds objects through the !php/object tag when the
+  # yaml.decode_php setting is on.
+  - id: php.yaml-parse
+    function: yaml_parse
+    arg: 0
+    kind: unserialize
+  # WordPress helper that calls unserialize on serialized-looking strings.
+  - id: php.maybe-unserialize
+    function: maybe_unserialize
+    arg: 0
+    kind: unserialize

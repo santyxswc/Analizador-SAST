@@ -1,0 +1,76 @@
+# Shell: functions and the backtick operator that run a command line, the
+# escaping functions that clear the shell kind, and the command runners whose
+# result is the output of a program rather than data from the request.
+
+version: 1
+
+sinks:
+  # Functions that pass a command line to the shell.
+  - id: php.exec
+    function: exec
+    arg: 0
+    kind: shell
+  - id: php.system
+    function: system
+    arg: 0
+    kind: shell
+  - id: php.passthru
+    function: passthru
+    arg: 0
+    kind: shell
+  - id: php.shell-exec
+    function: shell_exec
+    arg: 0
+    kind: shell
+  - id: php.popen
+    function: popen
+    arg: 0
+    kind: shell
+  - id: php.proc-open
+    function: proc_open
+    arg: 0
+    kind: shell
+
+  # pcntl_exec runs a program without a shell, but both the program and its
+  # arguments come from these two positions.
+  - id: php.pcntl-exec.path
+    function: pcntl_exec
+    arg: 0
+    kind: shell
+  - id: php.pcntl-exec.args
+    function: pcntl_exec
+    arg: 1
+    kind: shell
+
+  # The backtick operator is shell_exec in disguise.
+  - id: php.backtick
+    construct: shell_exec
+    arg: all
+    kind: shell
+
+sanitizers:
+  # Shell quoting. escapeshellcmd does not stop extra arguments (ADR 0003
+  # cannot tell the two apart), so it is modelled generously.
+  - id: php.escapeshellarg
+    function: escapeshellarg
+    from: arg[0]
+    removes: [shell]
+  - id: php.escapeshellcmd
+    function: escapeshellcmd
+    from: arg[0]
+    removes: [shell]
+
+  # What a command prints is not request data. The sink on the command line
+  # is checked before this flow applies.
+  - id: php.exec.output
+    function: exec
+    removes: all
+  - id: php.system.output
+    function: system
+    removes: all
+  - id: php.passthru.output
+    function: passthru
+    removes: all
+  - id: php.shell-exec.output
+    function: shell_exec
+    removes: all

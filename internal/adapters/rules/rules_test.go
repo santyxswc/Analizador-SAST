@@ -94,8 +94,11 @@ func TestDefaultPack(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 	sql, html := kind(t, m, "sql"), kind(t, m, "html")
+	shell, include, path := kind(t, m, "shell"), kind(t, m, "include"), kind(t, m, "path")
+	code, unser := kind(t, m, "code"), kind(t, m, "unserialize")
+	all := sql | html | shell | include | path | code | unser
 
-	if got := m.KindNames; !reflect.DeepEqual(got, []string{"sql", "html"}) {
+	if got := m.KindNames; !reflect.DeepEqual(got, []string{"sql", "html", "shell", "include", "path", "code", "unserialize"}) {
 		t.Errorf("KindNames = %v", got)
 	}
 	r := m.Rules[m.RuleOfKind[0]]
@@ -108,6 +111,24 @@ func TestDefaultPack(t *testing.T) {
 		x.ShortDescription != "Request data is written to the HTML response without escaping" ||
 		!strings.HasPrefix(x.FullDescription, "A value taken from the HTTP request is written") {
 		t.Errorf("xss rule = %+v", x)
+	}
+	newRules := []struct {
+		kind, id string
+		cwe      int
+		severity string
+	}{
+		{"shell", "php/command-injection", 78, "9.8"},
+		{"include", "php/file-inclusion", 98, "9.8"},
+		{"path", "php/path-traversal", 22, "7.5"},
+		{"code", "php/code-injection", 94, "9.8"},
+		{"unserialize", "php/unsafe-deserialization", 502, "8.1"},
+	}
+	for i, want := range newRules {
+		r := m.Rules[m.RuleOfKind[i+2]]
+		if r.ID != want.id || r.Kind != want.kind || r.CWE != want.cwe || r.SecuritySeverity != want.severity ||
+			r.Name == r.ShortDescription || r.Help == "" || r.FullDescription == r.ShortDescription {
+			t.Errorf("%s rule = %+v", want.kind, r)
+		}
 	}
 
 	tests := []struct {
@@ -129,14 +150,26 @@ func TestDefaultPack(t *testing.T) {
 			From: taint.Position{Kind: taint.PosArg, Index: 0}, To: taint.Position{Kind: taint.PosReturn}, Removes: html}},
 		{"intval", findFlow(t, m, "php.intval"), taint.Flow{
 			ID: "php.intval", Matcher: taint.Matcher{Kind: taint.MatchFunction, Name: "intval"},
-			From: taint.Position{Kind: taint.PosAllArgs}, To: taint.Position{Kind: taint.PosReturn}, Removes: sql | html}},
+			From: taint.Position{Kind: taint.PosAllArgs}, To: taint.Position{Kind: taint.PosReturn}, Removes: all}},
+		{"system", findSink(t, m, "php.system"), taint.Sink{
+			ID: "php.system", Matcher: taint.Matcher{Kind: taint.MatchFunction, Name: "system"},
+			Arg: taint.Position{Kind: taint.PosArg, Index: 0}, Kind: shell}},
+		{"backticks", findSink(t, m, "php.backtick"), taint.Sink{
+			ID: "php.backtick", Matcher: taint.Matcher{Kind: taint.MatchConstruct, Name: "shell_exec"},
+			Arg: taint.Position{Kind: taint.PosAllArgs}, Kind: shell}},
+		{"basename", findFlow(t, m, "php.basename"), taint.Flow{
+			ID: "php.basename", Matcher: taint.Matcher{Kind: taint.MatchFunction, Name: "basename"},
+			From: taint.Position{Kind: taint.PosArg, Index: 0}, To: taint.Position{Kind: taint.PosReturn}, Removes: path | include}},
+		{"base64_encode keeps path, include and code", findFlow(t, m, "php.base64-encode").Removes, sql | html | shell | unser},
+		{"SplFileObject constructor", findSink(t, m, "php.splfileobject.construct").Matcher, taint.Matcher{
+			Kind: taint.MatchMethod, Class: "splfileobject", Name: "__construct"}},
 		{"querySingle lower-cased", findSink(t, m, "php.sqlite3.query-single").Matcher, taint.Matcher{
 			Kind: taint.MatchMethod, Class: "sqlite3", Name: "querysingle", UnknownReceiver: true}},
 		{"str_replace propagator", findFlow(t, m, "php.str-replace.arg2"), taint.Flow{
 			ID: "php.str-replace.arg2", Matcher: taint.Matcher{Kind: taint.MatchFunction, Name: "str_replace"},
 			From: taint.Position{Kind: taint.PosArg, Index: 2}, To: taint.Position{Kind: taint.PosReturn}}},
 		{"superglobals", m.Sources[0], taint.Source{
-			ID: "php.superglobals", Variables: []string{"_GET", "_POST", "_REQUEST", "_COOKIE"}, Kinds: sql | html}},
+			ID: "php.superglobals", Variables: []string{"_GET", "_POST", "_REQUEST", "_COOKIE"}, Kinds: all}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

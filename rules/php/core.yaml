@@ -37,6 +37,16 @@ kinds:
     description: Reaches a SQL interpreter as query text
   - id: html
     description: Reaches an HTML response without escaping
+  - id: shell
+    description: Reaches an operating system shell as command text
+  - id: include
+    description: Reaches include or require as the path of a PHP file to run
+  - id: path
+    description: Reaches a filesystem function as a file or directory path
+  - id: code
+    description: Reaches the PHP interpreter as code or as the name of a callable
+  - id: unserialize
+    description: Reaches a deserializer that can create objects of any class
 
 rules:
   - id: php/sql-injection
@@ -71,6 +81,99 @@ rules:
       template engine that escapes by default, such as Blade's `{{ }}`.
     cwe: CWE-79
     security-severity: "6.1"
+    precision: high
+    level: error
+
+  - id: php/command-injection
+    kind: shell
+    name: OS command injection
+    message: Request data is used to build a shell command
+    description: >-
+      A value taken from the HTTP request becomes part of a command line run
+      by the shell. An attacker can add shell syntax such as `;`, `|` or `$()`
+      to run any command with the privileges of the web server.
+    help: >-
+      Avoid the shell: call a PHP function that does the work, or pass an
+      argument array to `proc_open` (PHP 7.4 and later), which runs the program
+      without a shell. If a command line is unavoidable, quote every value with
+      `escapeshellarg($value)` and keep the command name a constant.
+    cwe: CWE-78
+    security-severity: "9.8"
+    precision: high
+    level: error
+
+  - id: php/file-inclusion
+    kind: include
+    name: File inclusion
+    message: Request data is used as the path of an included PHP file
+    description: >-
+      A value taken from the HTTP request decides which file `include` or
+      `require` loads and runs. An attacker can make the application run a
+      file they uploaded, read local files, or, with `allow_url_include`, run
+      code from a remote server.
+    help: >-
+      Do not build the path from the request. Map the value to a fixed list of
+      files, for example `$pages = ['home' => 'home.php']; include __DIR__ .
+      '/pages/' . ($pages[$name] ?? 'home.php');`. Calling `basename()` on the
+      value removes directory parts but still allows any file in the
+      directory.
+    cwe: CWE-98
+    security-severity: "9.8"
+    precision: high
+    level: error
+
+  - id: php/path-traversal
+    kind: path
+    name: Path traversal
+    message: Request data is used as a filesystem path
+    description: >-
+      A value taken from the HTTP request becomes a file or directory path. An
+      attacker can use `../` sequences or an absolute path to read, write or
+      delete files outside the directory the application meant to expose.
+    help: >-
+      Keep only the file name with `basename($value)` and join it to a fixed
+      directory, or look the value up in a list of allowed names. When
+      subdirectories are needed, resolve the path with `realpath()` and check
+      that the result still starts with the base directory before using it.
+    cwe: CWE-22
+    security-severity: "7.5"
+    precision: high
+    level: error
+
+  - id: php/code-injection
+    kind: code
+    name: Code injection
+    message: Request data is run as PHP code or used as the name of a callable
+    description: >-
+      A value taken from the HTTP request reaches `eval`, `assert`,
+      `create_function` or the callable argument of `call_user_func`. An
+      attacker can run any PHP code, or call any function of their choice,
+      inside the application.
+    help: >-
+      Never evaluate request data as code. Replace `eval` with explicit logic,
+      and choose callables from a fixed map, for example `$actions = ['list' =>
+      'listItems']; $fn = $actions[$name] ?? null;`, instead of calling a name
+      taken from the request.
+    cwe: CWE-94
+    security-severity: "9.8"
+    precision: high
+    level: error
+
+  - id: php/unsafe-deserialization
+    kind: unserialize
+    name: Unsafe deserialization
+    message: Request data is passed to a deserializer that can create objects
+    description: >-
+      A value taken from the HTTP request is deserialized with `unserialize`
+      or a similar function. An attacker can create objects of any loaded
+      class and trigger their magic methods, which can lead to code execution
+      through gadget chains in the application or its libraries.
+    help: >-
+      Exchange data as JSON with `json_decode($value, true)`. If `unserialize`
+      cannot be avoided, pass `['allowed_classes' => false]` and verify an HMAC
+      of the payload before decoding it.
+    cwe: CWE-502
+    security-severity: "8.1"
     precision: high
     level: error
 
