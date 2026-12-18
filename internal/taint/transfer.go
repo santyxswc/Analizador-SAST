@@ -179,23 +179,24 @@ func (a *analysis) Transfer(block *ir.Block, in state) state {
 	return e.m
 }
 
-// requestTypes are the declared types a parameter filled from the URL can
-// have and still carry text of the request.
-var requestTypes = map[string]bool{"": true, "string": true, "mixed": true, "array": true, "iterable": true, "null": true}
+// textTypes are the declared types that can hold text of the request.
+var textTypes = map[string]bool{"": true, "string": true, "mixed": true, "array": true, "iterable": true}
 
 // fromRequest reports whether a parameter of an entry point may hold text
-// of the request: it is not declared with a class, which the framework
-// resolves to an object, nor with a numeric type.
+// of the request. It may when it is untyped or when its type, or one part
+// of its union type, can hold a string or an array: "string|int $id" can
+// be text. A parameter declared with a class, which the framework resolves
+// to an object, or with numeric types only, cannot.
 func fromRequest(p ir.Param) bool {
 	if p.Class != "" {
 		return false
 	}
 	for _, part := range strings.Split(strings.TrimPrefix(strings.ToLower(p.Type), "?"), "|") {
-		if !requestTypes[strings.TrimSpace(part)] {
-			return false
+		if textTypes[strings.TrimSpace(part)] {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // entryPoint returns the model entry that makes the parameters of this

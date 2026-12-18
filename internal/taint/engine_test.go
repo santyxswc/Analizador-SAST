@@ -416,12 +416,13 @@ func TestLaravel(t *testing.T) {
 				"    return DB::select(\"SELECT * FROM posts WHERE slug = '$slug'\");\n  }"))
 	})
 	t.Run("only public actions are routed to", func(t *testing.T) {
-		program(t, []string{file + ":7 " + sqli}, controller(
+		program(t, []string{file + ":7 " + sqli, file + ":22 " + sqli}, controller(
 			"  public function show($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
 				"  private function helper($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
 				"  protected function other($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
 				"  public static function make($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
-				"  public function typed(?int $a, User|null $u, int|float $n, ?string $s) {\n    return DB::select(\"SELECT $a $u $n\");\n  }"))
+				"  public function typed(?int $a, User|null $u, int|float $n, ?string $s) {\n    return DB::select(\"SELECT $a $u $n\");\n  }\n"+
+				"  public function union(string|int $id) {\n    return DB::select(\"SELECT $id\");\n  }"))
 	})
 	t.Run("allow-list kept in a property", func(t *testing.T) {
 		program(t, nil, controller(
