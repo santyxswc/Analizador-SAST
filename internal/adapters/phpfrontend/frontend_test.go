@@ -114,7 +114,7 @@ func FuzzAnalyze(f *testing.F) {
 		f.Add([]byte(s))
 	}
 	w := newWorker(f)
-	model, err := rules.Default()
+	model, err := rules.WithLaravel()
 	if err != nil {
 		f.Fatal(err)
 	}

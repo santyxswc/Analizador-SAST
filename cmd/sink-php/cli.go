@@ -172,7 +172,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			model, err := rules.Default()
+			model, err := rules.WithLaravel()
 			if err != nil {
 				return fmt.Errorf("load the built-in rules: %w", err)
 			}

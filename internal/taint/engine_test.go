@@ -40,7 +40,7 @@ func analyze(t testing.TB, sources ...string) []domain.Finding {
 		t.Fatal(err)
 	}
 	defer worker.Close()
-	model, err := rules.Default()
+	model, err := rules.WithLaravel()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,6 +314,78 @@ func TestIncludesShareVariables(t *testing.T) {
 	t.Run("a global read in a function", func(t *testing.T) {
 		program(t, []string{"a.php:5 " + xss},
 			"<?php\n$banner = $_GET['b'];\nfunction show() {\n  global $banner;\n  echo $banner;\n}\n")
+	})
+}
+
+func TestLaravel(t *testing.T) {
+	controller := func(body string) string {
+		return "@app/Http/Controllers/UserController.php\n<?php\nnamespace App\\Http\\Controllers;\n" +
+			"use Illuminate\\Http\\Request;\nuse Illuminate\\Support\\Facades\\DB;\n" +
+			"class UserController extends Controller {\n" + body + "\n}\n"
+	}
+	const file = "app/Http/Controllers/UserController.php"
+	view := func(name, body string) string { return "@resources/views/" + name + ".php\n" + body }
+
+	t.Run("request input reaches raw SQL", func(t *testing.T) {
+		program(t, []string{file + ":8 " + sqli}, controller(
+			"  public function index(Request $request) {\n    $name = $request->input('name');\n"+
+				"    return DB::select(\"SELECT * FROM users WHERE name = '$name'\");\n  }"))
+	})
+	t.Run("bound parameters are safe", func(t *testing.T) {
+		program(t, nil, controller(
+			"  public function index(Request $request) {\n    $name = $request->input('name');\n"+
+				"    return DB::select('SELECT * FROM users WHERE name = ?', [$name]);\n  }"))
+	})
+	t.Run("whereRaw on a builder", func(t *testing.T) {
+		program(t, []string{file + ":7 " + sqli}, controller(
+			"  public function index(Request $request) {\n"+
+				"    return User::query()->whereRaw('age > ' . $request->query('age'))->get();\n  }"))
+	})
+	t.Run("where binds its value", func(t *testing.T) {
+		program(t, nil, controller(
+			"  public function index(Request $request) {\n"+
+				"    return User::where('name', $request->input('name'))->orderByRaw('id desc')->get();\n  }"))
+	})
+	t.Run("request property", func(t *testing.T) {
+		program(t, []string{file + ":7 " + sqli}, controller(
+			"  public function index(Request $request) {\n"+
+				"    DB::statement(\"DELETE FROM t WHERE id = {$request->id}\");\n  }"))
+	})
+	t.Run("route parameter", func(t *testing.T) {
+		program(t, []string{file + ":7 " + sqli}, controller(
+			"  public function show($slug) {\n"+
+				"    return DB::select(\"SELECT * FROM posts WHERE slug = '$slug'\");\n  }"))
+	})
+	t.Run("numeric route parameter", func(t *testing.T) {
+		program(t, nil, controller(
+			"  public function show(int $id) {\n"+
+				"    return DB::select(\"SELECT * FROM posts WHERE id = $id\");\n  }"))
+	})
+	t.Run("helper function", func(t *testing.T) {
+		program(t, []string{file + ":7 " + xss}, controller(
+			"  public function show() {\n"+
+				"    return response('<h1>' . request('title') . '</h1>');\n  }"))
+	})
+	t.Run("view data printed raw", func(t *testing.T) {
+		program(t, []string{"resources/views/users/show.php:2 " + xss},
+			controller("  public function show(Request $request) {\n"+
+				"    return view('users.show', ['bio' => $request->input('bio'), 'id' => 7]);\n  }"),
+			view("users/show", "<h1><?= $id ?></h1>\n<p><?= $bio ?></p>\n<p><?= e($bio) ?></p>\n"))
+	})
+	t.Run("view data through compact and with", func(t *testing.T) {
+		program(t, []string{"resources/views/a.php:1 " + xss, "resources/views/b.php:1 " + xss},
+			controller("  public function a(Request $request) {\n    $bio = $request->input('bio');\n"+
+				"    return view('a', compact('bio'));\n  }\n"+
+				"  public function b(Request $request) {\n"+
+				"    return view('b')->with('title', $request->input('t'))->with(['n' => 1]);\n  }"),
+			view("a", "<p><?= $bio ?></p>\n"),
+			view("b", "<p><?= $title ?></p>\n<p><?= $n ?></p>\n"))
+	})
+	t.Run("a view only sees the keys it is given", func(t *testing.T) {
+		program(t, nil,
+			controller("  public function show(Request $request) {\n    $bio = $request->input('bio');\n"+
+				"    return view('users.show', ['name' => 'x']);\n  }"),
+			view("users/show", "<p><?= $bio ?></p>\n"))
 	})
 }
 

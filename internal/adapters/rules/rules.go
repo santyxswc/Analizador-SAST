@@ -45,6 +45,20 @@ func Default() (*taint.Model, error) {
 	return load([]packDir{defaultPack()})
 }
 
+// WithLaravel loads the PHP pack together with the Laravel pack.
+func WithLaravel() (*taint.Model, error) {
+	laravel := packDir{fsys: rulepack.FS, dir: laravelPackDir, display: "rules/" + laravelPackDir}
+	m, err := load([]packDir{defaultPack(), laravel})
+	if err != nil {
+		return nil, err
+	}
+	addLaravel(m)
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 // LoadFS loads and merges every *.yaml and *.yml file directly inside each of
 // dirs in fsys, in name order, then checks the result as a whole. Errors name
 // files by their path in fsys.

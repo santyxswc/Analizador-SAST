@@ -10,7 +10,9 @@ package rules
 
 import "embed"
 
-// FS holds the default PHP pack, under the directory "php".
+// FS holds the rule packs that ship with the tool, one directory each:
+// "php" for the language and its bundled extensions, "laravel" for the
+// framework.
 //
-//go:embed php/*.yaml
+//go:embed php/*.yaml laravel/*.yaml
 var FS embed.FS

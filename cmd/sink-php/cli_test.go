@@ -42,7 +42,7 @@ func TestGoldenCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, err := rules.Default()
+	model, err := rules.WithLaravel()
 	if err != nil {
 		t.Fatal(err)
 	}

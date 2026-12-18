@@ -52,6 +52,7 @@ type analysis struct {
 	exit     state           // top-level code: the variables when it ends
 
 	concats map[int]*ir.Instr // temporaries built by concatenation, for include paths
+	views   map[int][]*unit   // temporaries that hold a rendered template, with the template files
 	written map[string]bool   // top-level code: the variables it assigns
 }
 
@@ -63,6 +64,7 @@ func newAnalysis(eng *Engine, u *unit) *analysis {
 		mergeKeys: make([]string, u.fn.NumMerge),
 		closures:  map[int]state{},
 		entries:   map[*unit]state{},
+		views:     map[int][]*unit{},
 		sum: &summary{
 			paramToReturn: make([]Kinds, len(u.fn.Params)),
 			paramToThis:   make([]Kinds, len(u.fn.Params)),
@@ -130,8 +132,17 @@ func (a *analysis) Entry() state {
 			st[k] = c
 		}
 	case ir.FuncNamed, ir.FuncMethod:
+		entry := a.entryPoint()
 		for i, p := range a.fn.Params {
-			st["$"+p.Name] = cell{whole: fact{{label: labelParam + i, kinds: a.all}}}
+			f := fact{{label: labelParam + i, kinds: a.all}}
+			if entry != nil && p.Class == "" && !numericTypes[strings.ToLower(strings.TrimPrefix(p.Type, "?"))] {
+				// The framework fills this parameter from the request.
+				what := "`$" + p.Name + "`"
+				f = append(f, item{label: labelSource, from: origin{path: a.path, span: a.fn.Span}, kinds: entry.Kinds, why: &Step{
+					Path: a.path, Span: a.declaration(), Text: "request data enters through the parameter " + what, What: what,
+				}})
+			}
+			st["$"+p.Name] = cell{whole: f}
 		}
 		if a.hasThis() {
 			st["$this"] = cell{whole: fact{{label: labelThis, kinds: a.all}}}
@@ -150,6 +161,34 @@ func (a *analysis) Transfer(block *ir.Block, in state) state {
 		a.instr(e, &block.Instrs[i])
 	}
 	return e.m
+}
+
+// numericTypes are the declared parameter types that cannot carry text.
+var numericTypes = map[string]bool{"int": true, "float": true, "bool": true}
+
+// entryPoint returns the model entry that makes the parameters of this
+// function request data, if any: a method of a class the framework calls.
+func (a *analysis) entryPoint() *EntryPoint {
+	if a.fn.Kind != ir.FuncMethod || a.fn.Class == "" || strings.HasPrefix(methodName(a.fn), "__") {
+		return nil
+	}
+	class := normName(a.fn.Class)
+	for i := range a.eng.model.EntryPoints {
+		if e := &a.eng.model.EntryPoints[i]; class != e.Class && a.eng.prog.isSubtype(class, e.Class) {
+			return e
+		}
+	}
+	return nil
+}
+
+// declaration returns the first line of the function, where its parameters
+// are declared.
+func (a *analysis) declaration() ir.Span {
+	span := a.fn.Span
+	if span.End.Line > span.Start.Line {
+		span.End = domain.Position{Line: span.Start.Line + 1, Column: 1}
+	}
+	return span
 }
 
 // hasThis reports whether the function runs on an object.
@@ -315,6 +354,12 @@ func (a *analysis) read(e *env, v ir.Value, span ir.Span) fact {
 		}}}
 	}
 	c := a.cellOf(e, p)
+	if kinds := a.objectSource(p); kinds != 0 {
+		what := "`" + p.String() + "`"
+		c.whole = join(c.whole, fact{{label: labelSource, from: origin{path: a.path, span: span}, kinds: kinds, why: &Step{
+			Path: a.path, Span: span, Text: "user input enters through " + what, What: what,
+		}}})
+	}
 	if len(p.Path) == 0 {
 		return c.flat()
 	}
@@ -322,6 +367,27 @@ func (a *analysis) read(e *env, v ir.Value, span ir.Span) fact {
 		return join(c.whole, c.field(name))
 	}
 	return c.flat()
+}
+
+// objectSource returns the kinds a read of a property or an element is
+// tainted for because the object is of a class that holds request data.
+func (a *analysis) objectSource(p ir.Place) Kinds {
+	// Inside the class itself, $this->name is the object's own state, not
+	// the magic read of an input value.
+	if len(p.Path) == 0 || p.Root != ir.RootVar || p.Name == "this" || len(a.eng.model.ObjectSources) == 0 {
+		return 0
+	}
+	class := a.varTypes[p.Name]
+	if class == "" {
+		return 0
+	}
+	var kinds Kinds
+	for _, o := range a.eng.model.ObjectSources {
+		if a.eng.prog.isSubtype(class, o.Class) {
+			kinds |= o.Kinds
+		}
+	}
+	return kinds
 }
 
 // readAll returns the joined taint of several values.
@@ -943,6 +1009,10 @@ func (a *analysis) call(e *env, in *ir.Instr) {
 		desc = "new " + c.Class + "()"
 	}
 
+	if a.render(e, in, k, class, args) {
+		return
+	}
+
 	// A callee that is itself computed is unknown code.
 	unknown := func() {
 		f := join(a.readAll(e, in.Args, in.Span), recv)
@@ -1087,4 +1157,127 @@ func (a *analysis) model(e *env, in *ir.Instr, k matchKey, class string, args []
 		out = join(out, from.step(a.path, in.Span, "passes through `"+desc+"`"))
 	}
 	return out, matched
+}
+
+// render handles the calls that render a template: the template file is
+// analyzed with the keys of the data as its variables. It reports whether
+// the call was one of those.
+func (a *analysis) render(e *env, in *ir.Instr, k matchKey, class string, args []fact) bool {
+	c := in.Call
+	var targets []*unit
+	data := -1
+	handled := false
+
+	if c.Kind == ir.CallMethod && a.eng.withMethods[k.name] {
+		// $view->with('key', $value) and $view->with([...]) add data to
+		// a template rendered earlier in the same expression.
+		if recv, ok := c.Receiver.(ir.Place); ok && recv.IsTemp() && a.views[recv.ID] != nil {
+			targets, handled = a.views[recv.ID], true
+			if key, ok := constString(in.Args, 0); ok && len(args) > 1 {
+				a.handData(targets, state{"$" + key: cell{whole: args[1]}})
+			} else if len(in.Args) == 1 {
+				data = 0
+			}
+		}
+	}
+	if !handled {
+		for _, t := range a.eng.templates[k] {
+			if t.Matcher.Kind == MatchMethod && (class == "" || !a.eng.prog.isSubtype(class, t.Matcher.Class)) {
+				continue
+			}
+			handled = true
+			if name, ok := constString(in.Args, t.NameArg); ok {
+				targets = append(targets, a.templateFiles(t, name)...)
+			}
+			if t.DataArg >= 0 && t.DataArg < len(in.Args) {
+				data = t.DataArg
+			}
+		}
+	}
+	if !handled {
+		return false
+	}
+	if data >= 0 {
+		a.handData(targets, a.variablesOf(e, in.Args[data], args[data]))
+	}
+	if in.Dst != nil && in.Dst.IsTemp() && len(targets) > 0 {
+		a.views[in.Dst.ID] = targets
+	}
+	a.setDst(e, in, nil)
+	return true
+}
+
+// constString returns argument i when it is a string literal.
+func constString(args []ir.Value, i int) (string, bool) {
+	if i < 0 || i >= len(args) {
+		return "", false
+	}
+	c, ok := args[i].(ir.Const)
+	return c.Text, ok && c.Kind == ir.ConstString
+}
+
+// variablesOf turns an array of template data into the variables the
+// template sees: every key written in the source is a variable; taint that
+// is not tied to a key may be in any of them.
+func (a *analysis) variablesOf(e *env, v ir.Value, flat fact) state {
+	st := state{}
+	p, ok := v.(ir.Place)
+	if !ok {
+		return st
+	}
+	if len(p.Path) > 0 || a.source(p) != nil {
+		st[wildKey] = cell{whole: flat}
+		return st
+	}
+	c := a.cellOf(e, p)
+	for _, ff := range c.fields {
+		if name, isKey := strings.CutPrefix(ff.name, "["); isKey {
+			st["$"+name] = cell{whole: ff.f}
+		}
+	}
+	if len(c.whole) > 0 {
+		st[wildKey] = cell{whole: c.whole}
+	}
+	return st
+}
+
+// handData records the variables some template files start with.
+func (a *analysis) handData(targets []*unit, vars state) {
+	if !a.report {
+		return
+	}
+	vars = a.visible(vars)
+	for _, t := range targets {
+		a.entries[t], _ = joinStates(a.entries[t], vars)
+	}
+}
+
+// templateFiles returns the top-level code of the files a template name
+// may refer to.
+func (a *analysis) templateFiles(t *Template, name string) []*unit {
+	if name == "" || strings.Contains(name, "::") || strings.Contains(name, "..") {
+		return nil
+	}
+	rel := strings.ReplaceAll(name, ".", "/")
+	prog := a.eng.prog
+	var out []*unit
+	for _, dir := range append(append([]string{}, t.Dirs...), "") {
+		for _, ext := range t.Extensions {
+			file := rel + ext
+			if dir != "" {
+				file = dir + "/" + file
+			}
+			for _, p := range prog.sortedPaths {
+				if p == file || strings.HasSuffix(p, "/"+file) {
+					if u := prog.byFile[prog.paths[p]][0]; u != nil && len(out) < maxIncludeTargets {
+						out = append(out, u)
+					}
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out // the configured directories win over a bare suffix match
+		}
+	}
+	return out
 }

@@ -128,6 +128,8 @@ type Engine struct {
 	sourceCalls map[matchKey][]*Source
 	sinks       map[matchKey][]*Sink
 	flows       map[matchKey][]*Flow
+	templates   map[matchKey][]*Template
+	withMethods map[string]bool // methods that add data to a rendered template
 	classes     map[string]bool // classes the model names
 
 	includes map[*ir.Instr][]*unit // resolved include statements
@@ -156,6 +158,8 @@ func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 		sourceCalls: map[matchKey][]*Source{},
 		sinks:       map[matchKey][]*Sink{},
 		flows:       map[matchKey][]*Flow{},
+		templates:   map[matchKey][]*Template{},
+		withMethods: map[string]bool{},
 		classes:     map[string]bool{},
 
 		includes:      map[*ir.Instr][]*unit{},
@@ -183,6 +187,20 @@ func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 	for i := range model.Flows {
 		f := &model.Flows[i]
 		eng.flows[key(f.Matcher)] = append(eng.flows[key(f.Matcher)], f)
+	}
+
+	for i := range model.Templates {
+		t := &model.Templates[i]
+		eng.templates[key(t.Matcher)] = append(eng.templates[key(t.Matcher)], t)
+		if t.With != "" {
+			eng.withMethods[t.With] = true
+		}
+	}
+	for _, e := range model.EntryPoints {
+		eng.classes[e.Class] = true
+	}
+	for _, o := range model.ObjectSources {
+		eng.classes[o.Class] = true
 	}
 
 	eng.run()

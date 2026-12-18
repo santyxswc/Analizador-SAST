@@ -111,6 +111,43 @@ type Flow struct {
 	Removes Kinds
 }
 
+// Template says that a call renders a template file with data: the keys of
+// the data become variables of the template.
+type Template struct {
+	ID      string
+	Matcher Matcher
+
+	NameArg int // argument with the template name, such as "users.show"
+	DataArg int // argument with the data array; -1 when the call takes none
+
+	// With names a method of the returned object that adds data, such as
+	// with('key', $value) or with([...]). Empty when there is none.
+	With string
+
+	// Dirs are the directories templates live in, and Extensions the file
+	// extensions tried, in order. Dots in a template name are directories.
+	Dirs       []string
+	Extensions []string
+}
+
+// EntryPoint says that the framework calls the methods of the subclasses of
+// a class with request data in their parameters: controller actions get the
+// segments of the URL. Parameters declared with a class or a numeric type
+// are left out.
+type EntryPoint struct {
+	ID    string
+	Class string // lower case
+	Kinds Kinds
+}
+
+// ObjectSource says that the properties and elements of the objects of a
+// class, or of its subclasses, hold untrusted data: $request->name.
+type ObjectSource struct {
+	ID    string
+	Class string // lower case
+	Kinds Kinds
+}
+
 // Model is everything the engine knows about the APIs of a language and its
 // frameworks, plus the rules that turn a tainted sink into a finding.
 type Model struct {
@@ -125,6 +162,10 @@ type Model struct {
 	Sources []Source
 	Sinks   []Sink
 	Flows   []Flow
+
+	Templates     []Template
+	EntryPoints   []EntryPoint
+	ObjectSources []ObjectSource
 }
 
 // Kind returns the bit of a kind name, and whether the model declares it.
@@ -229,6 +270,33 @@ func (m *Model) Validate() error {
 		}
 		if !all.Has(f.Removes) {
 			return fmt.Errorf("%s: a flow removes only declared kinds", f.ID)
+		}
+	}
+	for _, t := range m.Templates {
+		if err := matcher(t.ID, t.Matcher, true); err != nil {
+			return err
+		}
+		if t.NameArg < 0 || t.DataArg < -1 || len(t.Extensions) == 0 || t.With != strings.ToLower(t.With) {
+			return fmt.Errorf("%s: a template call names its arguments and at least one extension", t.ID)
+		}
+	}
+	class := func(id, name string, kinds Kinds) error {
+		if name == "" || name != strings.ToLower(name) || strings.HasPrefix(name, `\`) {
+			return fmt.Errorf("%s: class names must be lower case without a leading backslash", id)
+		}
+		if kinds == 0 || !all.Has(kinds) {
+			return fmt.Errorf("%s: taints for at least one declared kind", id)
+		}
+		return nil
+	}
+	for _, e := range m.EntryPoints {
+		if err := class(e.ID, e.Class, e.Kinds); err != nil {
+			return err
+		}
+	}
+	for _, o := range m.ObjectSources {
+		if err := class(o.ID, o.Class, o.Kinds); err != nil {
+			return err
 		}
 	}
 	return nil
