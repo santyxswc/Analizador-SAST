@@ -63,7 +63,7 @@ func decodeEscape(seq string) string {
 	default:
 		if seq[1] >= '0' && seq[1] <= '7' {
 			if v, err := strconv.ParseUint(seq[1:], 8, 16); err == nil {
-				return string([]byte{byte(v)}) // PHP keeps the low byte
+				return string([]byte{byte(v & 0xff)}) // #nosec G115 -- PHP keeps the low byte of an octal escape
 			}
 		}
 	}

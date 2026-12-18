@@ -604,7 +604,7 @@ func (t *bladeTranslator) skipString(i int) int {
 		}
 	}
 	if t.memoOK {
-		t.strMemo[i] = int32(end)
+		t.strMemo[i] = int32(end) // #nosec G115 -- the memo tables are used only when the input is shorter than MaxInt32
 	}
 	return end
 }
@@ -650,7 +650,7 @@ func (t *bladeTranslator) matchParen(open int) int {
 		case ')':
 			o := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			memo[o] = int32(i)
+			memo[o] = int32(i) // #nosec G115 -- the memo tables are used only when the input is shorter than MaxInt32
 			if len(stack) == 0 {
 				return i
 			}

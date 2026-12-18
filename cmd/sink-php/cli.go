@@ -90,25 +90,29 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 func startProfiles(cpuPath, memPath string) (stop func(), err error) {
 	var cpuFile *os.File
 	if cpuPath != "" {
-		if cpuFile, err = os.Create(cpuPath); err != nil {
+		cpuFile, err = os.Create(cpuPath) // #nosec G304 -- the profile path is chosen by the user on the command line
+		if err != nil {
 			return nil, fmt.Errorf("create the CPU profile: %w", err)
 		}
 		if err := pprof.StartCPUProfile(cpuFile); err != nil {
-			cpuFile.Close()
+			_ = cpuFile.Close() // the profile error is the one worth returning
 			return nil, fmt.Errorf("start the CPU profile: %w", err)
 		}
 	}
 	return func() {
+		// A profile that cannot be written is not worth failing a scan
+		// for: these errors are dropped on purpose.
 		if cpuFile != nil {
 			pprof.StopCPUProfile()
-			cpuFile.Close()
+			_ = cpuFile.Close()
 		}
 		if memPath != "" {
 			// Not collecting first: the profile then shows what the scan
 			// still held at its end, garbage included in the totals.
-			if file, err := os.Create(memPath); err == nil {
+			file, err := os.Create(memPath) // #nosec G304 -- the profile path is chosen by the user on the command line
+			if err == nil {
 				_ = pprof.Lookup("allocs").WriteTo(file, 0)
-				file.Close()
+				_ = file.Close()
 			}
 		}
 	}, nil
@@ -116,11 +120,11 @@ func startProfiles(cpuPath, memPath string) (stop func(), err error) {
 
 // readBaseline reads the fingerprints of an earlier SARIF report.
 func readBaseline(path string) (map[string]bool, error) {
-	file, err := os.Open(path)
+	file, err := os.Open(path) // #nosec G304 -- the baseline path is chosen by the user on the command line
 	if err != nil {
 		return nil, fmt.Errorf("open the baseline: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }() // read only: nothing is lost if closing fails
 	known, err := report.ReadBaseline(file)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)

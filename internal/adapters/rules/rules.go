@@ -155,7 +155,7 @@ func readFile(fsys fs.FS, name, display string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading rule file %s: %w", display, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }() // read only: nothing is lost if closing fails
 	data, err := io.ReadAll(io.LimitReader(f, MaxFileSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading rule file %s: %w", display, err)
