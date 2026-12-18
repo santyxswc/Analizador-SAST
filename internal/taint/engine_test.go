@@ -192,6 +192,8 @@ func TestFieldsAndArrays(t *testing.T) {
 
 func TestMoreSources(t *testing.T) {
 	run(t, []testCase{
+		{"filled by reference", "preg_match('@^(.+?)/?$@', $_SERVER['REQUEST_URI'], $found);\necho $found[1];\nparse_str($_SERVER['QUERY_STRING'], $q);\necho $q['a'];\npreg_match('/x/', 'constant', $found);\necho $found[0];",
+			[]string{at(3, xss), at(5, xss)}},
 		{"request headers", "echo $_SERVER['HTTP_USER_AGENT'];\necho $_SERVER['REQUEST_URI'];\necho $_SERVER['DOCUMENT_ROOT'];\necho $_SERVER[$k];",
 			[]string{at(2, xss), at(3, xss)}},
 		{"uploaded file", "$f = $_FILES['doc'];\nmove_uploaded_file($_FILES['doc']['tmp_name'], '/srv/up/' . $_FILES['doc']['name']);\nmove_uploaded_file($_FILES['doc']['tmp_name'], '/srv/up/x');",

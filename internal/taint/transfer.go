@@ -9,6 +9,7 @@ package taint
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -451,14 +452,14 @@ func (a *analysis) readRaw(e *env, v ir.Value, span ir.Span) fact {
 		return nil
 	}
 	if src := a.source(p); src != nil {
-		what := "`" + p.String() + "`"
+		what := "`" + shown(p) + "`"
 		return fact{{label: labelSource, from: origin{path: a.path, span: span}, kinds: src.Kinds, why: &Step{
 			Path: a.path, Span: span, Text: "user input enters through " + what, What: what,
 		}}}
 	}
 	c := a.cellOf(e, p)
 	if kinds := a.objectSource(p); kinds != 0 {
-		what := "`" + p.String() + "`"
+		what := "`" + shown(p) + "`"
 		c.whole = join(c.whole, fact{{label: labelSource, from: origin{path: a.path, span: span}, kinds: kinds, why: &Step{
 			Path: a.path, Span: span, Text: "user input enters through " + what, What: what,
 		}}})
@@ -882,6 +883,31 @@ func traceOf(s *Step) []domain.TraceStep {
 	return out
 }
 
+// unlooped drops the steps of a trace that repeat an earlier one. Data
+// that goes round a recursion passes the same places again and again,
+// which tells the reader nothing new.
+func unlooped(steps []domain.TraceStep) []domain.TraceStep {
+	seen := make(map[domain.TraceStep]bool, len(steps))
+	out := steps[:0:0]
+	for _, s := range steps {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// computedKey matches a key that is a temporary of the IR, which means
+// nothing to the reader of a report.
+var computedKey = regexp.MustCompile(`([\[{])[tm]\d+([\]}])`)
+
+// shown returns a place the way a report names it: as the code wrote it,
+// with "..." where a key is computed.
+func shown(p ir.Place) string {
+	return computedKey.ReplaceAllString(p.String(), "${1}...${2}")
+}
+
 // sourceOf returns what the first step of a chain says the data came from.
 func sourceOf(s *Step) string {
 	for s != nil && s.Prev != nil {
@@ -1019,10 +1045,14 @@ func (a *analysis) reach(it item, r sinkReach) {
 			return
 		}
 		msg := "Untrusted data reaches " + r.desc
-		if from := sourceOf(it.why); from != "" {
+		from := sourceOf(it.why)
+		if from != "" {
 			msg = fmt.Sprintf("Untrusted data from %s reaches %s", from, r.desc)
 		}
-		a.found = append(a.found, finding{rule: rule, loc: r.loc, msg: msg, trace: r.steps})
+		// $_GET['a'] and $_GET['b'] on one line are one finding; $_GET
+		// and $_POST are two.
+		root, _, _ := strings.Cut(from, "[")
+		a.found = append(a.found, finding{rule: rule, loc: r.loc, msg: msg, from: root, trace: unlooped(r.steps)})
 	case it.label == labelThis:
 		a.sum.thisSinks = addSink(a.sum.thisSinks, r)
 	case it.label-labelParam < len(a.sum.paramSinks):
@@ -1281,9 +1311,22 @@ func (a *analysis) model(e *env, in *ir.Instr, k matchKey, class string, args []
 			from = recv
 		}
 		from = from.without(fl.Removes)
-		if fl.To.Kind == PosReceiver {
+		switch fl.To.Kind {
+		case PosReceiver:
 			if recvValue != nil {
 				a.weakWrite(e, recvValue, from.step(a.path, in.Span, "stored in the object by `"+desc+"`"))
+			}
+			continue
+		case PosArg:
+			// preg_match($re, $text, $found) fills $found: the variable
+			// passed there holds what the function took from the text.
+			for _, j := range argsAt(in, fl.To.Index, "") {
+				if j >= len(in.Args) {
+					continue
+				}
+				if dst, ok := in.Args[j].(ir.Place); ok {
+					a.write(e, dst, from.step(a.path, in.Span, "written to `"+shown(dst)+"` by `"+desc+"`"), in.Span)
+				}
 			}
 			continue
 		}

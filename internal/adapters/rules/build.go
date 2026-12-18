@@ -751,8 +751,8 @@ func flowEnds(path string, fromNode, toNode *yaml.Node) (from, to taint.Position
 		if to, err = position(path, toNode, "to"); err != nil {
 			return from, to, err
 		}
-		if to.Kind != taint.PosReturn && to.Kind != taint.PosReceiver {
-			return from, to, nodeError(path, toNode, "to is return or receiver")
+		if to.Kind == taint.PosAllArgs {
+			return from, to, nodeError(path, toNode, "to is return, receiver or arg[N]")
 		}
 	}
 	return from, to, nil

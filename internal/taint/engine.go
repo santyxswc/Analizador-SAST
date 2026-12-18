@@ -102,6 +102,7 @@ type finding struct {
 	rule  int
 	loc   domain.Location
 	msg   string
+	from  string // the variable or function the data came from, without keys
 	trace []domain.TraceStep
 }
 
@@ -311,13 +312,14 @@ func (eng *Engine) findings() []domain.Finding {
 	type key struct {
 		loc    domain.Location
 		source domain.Location
+		from   string // two sources may enter on one line: $_GET and $_POST
 		rule   int
 	}
 	seen := map[key]bool{}
 	var out []domain.Finding
 	for _, u := range eng.prog.units {
 		for _, f := range u.findings {
-			k := key{loc: f.loc, rule: f.rule}
+			k := key{loc: f.loc, from: f.from, rule: f.rule}
 			if len(f.trace) > 0 {
 				k.source = f.trace[0].Location
 			}

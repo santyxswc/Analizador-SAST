@@ -187,6 +187,25 @@ sanitizers:
     removes: [sql, html, shell, unserialize]
 
 propagators:
+  # Functions that fill a variable passed by reference with pieces of the
+  # text they were given.
+  - id: php.preg-match.matches
+    function: preg_match
+    from: arg[1]
+    to: arg[2]
+  - id: php.preg-match-all.matches
+    function: preg_match_all
+    from: arg[1]
+    to: arg[2]
+  - id: php.parse-str.result
+    function: parse_str
+    from: arg[0]
+    to: arg[1]
+  - id: php.mb-parse-str.result
+    function: mb_parse_str
+    from: arg[0]
+    to: arg[1]
+
   # Only the subject comes back; the other arguments are lengths, character
   # lists or flags.
   - id: php.trim

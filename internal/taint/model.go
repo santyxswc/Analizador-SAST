@@ -120,7 +120,7 @@ type Flow struct {
 	ID      string
 	Matcher Matcher
 	From    Position // PosArg, PosAllArgs or PosReceiver
-	To      Position // PosReturn or PosReceiver
+	To      Position // PosReturn, PosReceiver, or PosArg for an argument the function fills by reference
 	Removes Kinds
 }
 
@@ -309,8 +309,8 @@ func (m *Model) Validate() error {
 		if f.From.Kind != PosArg && f.From.Kind != PosAllArgs && f.From.Kind != PosReceiver || f.From.Index < 0 {
 			return fmt.Errorf("%s: a flow starts at an argument, all arguments or the receiver", f.ID)
 		}
-		if f.To.Kind != PosReturn && f.To.Kind != PosReceiver {
-			return fmt.Errorf("%s: a flow ends at the return value or the receiver", f.ID)
+		if f.To.Kind != PosReturn && f.To.Kind != PosReceiver && f.To.Kind != PosArg || f.To.Index < 0 {
+			return fmt.Errorf("%s: a flow ends at the return value, the receiver or an argument passed by reference", f.ID)
 		}
 		if !all.Has(f.Removes) {
 			return fmt.Errorf("%s: a flow removes only declared kinds", f.ID)
