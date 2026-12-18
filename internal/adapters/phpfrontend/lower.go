@@ -694,6 +694,9 @@ func (l *lowerer) classDecl(n *ts.Node, kind ir.ClassKind, name string) {
 				}
 				static := l.hasKid(&member, "static_modifier")
 				idx := l.function(&member, class.Name+"::"+l.text(nameNode), ir.FuncMethod, static, l.child(&member, "body"), false)
+				if v := l.kidOfKind(&member, "visibility_modifier"); v != nil && l.text(v) != "public" {
+					l.file.Functions[idx].Hidden = true
+				}
 				class.Methods = append(class.Methods, idx)
 			case "property_declaration":
 				static := l.hasKid(&member, "static_modifier")

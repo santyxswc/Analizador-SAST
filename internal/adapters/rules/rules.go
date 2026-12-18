@@ -51,6 +51,9 @@ func Default() (*taint.Model, error) {
 func Builtin(extra ...string) (*taint.Model, error) {
 	packs := []packDir{defaultPack(), {fsys: rulepack.FS, dir: laravelPackDir, display: "rules/" + laravelPackDir}}
 	for _, d := range extra {
+		if info, err := os.Stat(d); err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("%s is not a directory of rule files", d)
+		}
 		packs = append(packs, packDir{fsys: os.DirFS(d), dir: ".", display: filepath.ToSlash(d)})
 	}
 	m, err := load(packs)

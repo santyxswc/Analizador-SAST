@@ -202,6 +202,11 @@ type Model struct {
 	Flows   []Flow
 	Guards  []Guard
 
+	// NoReturn names the functions that never return: they throw or end
+	// the request, as abort() does in Laravel. Code after a call to one
+	// of them is not reached. Names are lower case.
+	NoReturn []string
+
 	Templates     []Template
 	EntryPoints   []EntryPoint
 	ObjectSources []ObjectSource

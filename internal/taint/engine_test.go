@@ -224,6 +224,9 @@ func TestValidationGuards(t *testing.T) {
 		{"switch cases", "$x = $_GET['x'];\nswitch ($x) {\n  case 'a':\n  case 'b':\n    echo $x;\n    break;\n  default:\n    echo $x;\n}", []string{at(9, xss)}},
 		{"check on a case-folded copy", "$ext = $_GET['e'];\nif (strtolower($ext) == 'jpg' || strtoupper($ext) === 'PNG') {\n  echo $ext;\n}\nif (in_array(strtolower($ext), ['gif', 'bmp'])) {\n  echo $ext;\n}\nif (md5($ext) == 'abc') {\n  echo $ext;\n}",
 			[]string{at(10, xss)}},
+		{"a range that lets markup through", "$x = $_GET['x'];\nif (preg_match('/^[.-z]+$/', $x)) {\n  echo $x;\n}\nif (preg_match('/^[A-z]+$/', $x)) {\n  echo $x;\n}", []string{at(4, xss), at(7, xss)}},
+		{"a write to another element keeps the check", "$row = ['id' => $_POST['id']];\nif (is_numeric($row['id'])) {\n  $row['name'] = 'x';\n  echo $row['id'];\n  $row['id'] = $_GET['other'];\n  echo $row['id'];\n}", []string{at(7, xss)}},
+		{"abort ends the request", "$id = $_GET['id'];\nif (!is_numeric($id)) {\n  abort(422);\n}\necho $id;", nil},
 		{"anchored pattern", "$x = $_GET['x'];\nif (preg_match('/^[a-z0-9_-]+$/i', $x)) {\n  echo $x;\n}\nif (preg_match('/^\\d+\\.\\d+$/', $x)) {\n  echo $x;\n}", nil},
 		{"pattern that is not anchored", "$x = $_GET['x'];\nif (preg_match('/[a-z]+/', $x)) {\n  echo $x;\n}\nif (preg_match('/^.*$/', $x)) {\n  echo $x;\n}",
 			[]string{at(4, xss), at(7, xss)}},
@@ -411,6 +414,20 @@ func TestLaravel(t *testing.T) {
 		program(t, []string{file + ":7 " + sqli}, controller(
 			"  public function show($slug) {\n"+
 				"    return DB::select(\"SELECT * FROM posts WHERE slug = '$slug'\");\n  }"))
+	})
+	t.Run("only public actions are routed to", func(t *testing.T) {
+		program(t, []string{file + ":7 " + sqli}, controller(
+			"  public function show($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
+				"  private function helper($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
+				"  protected function other($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
+				"  public static function make($slug) {\n    return DB::select(\"SELECT '$slug'\");\n  }\n"+
+				"  public function typed(?int $a, User|null $u, int|float $n, ?string $s) {\n    return DB::select(\"SELECT $a $u $n\");\n  }"))
+	})
+	t.Run("allow-list kept in a property", func(t *testing.T) {
+		program(t, nil, controller(
+			"  private $sortable = ['name', 'email'];\n  public function index(Request $request) {\n    $sort = $request->query('sort');\n"+
+				"    if (!in_array($sort, $this->sortable)) {\n      abort(400);\n    }\n"+
+				"    return User::query()->orderByRaw($sort)->get();\n  }"))
 	})
 	t.Run("numeric route parameter", func(t *testing.T) {
 		program(t, nil, controller(

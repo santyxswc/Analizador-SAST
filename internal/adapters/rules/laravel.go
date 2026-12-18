@@ -62,6 +62,9 @@ func addLaravel(m *taint.Model) {
 	include.Scope = true
 	m.Templates = append(m.Templates, include)
 
+	// Helpers that end the request by throwing.
+	m.NoReturn = append(m.NoReturn, "abort", "dd")
+
 	for _, class := range controllerClasses {
 		// Route parameters arrive as the arguments of controller actions.
 		m.EntryPoints = append(m.EntryPoints, taint.EntryPoint{ID: "laravel.controller." + class, Class: class, Kinds: all})

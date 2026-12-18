@@ -277,6 +277,7 @@ type Function struct {
 	Class    string // enclosing class, resolved; empty outside classes
 	Static   bool
 	Abstract bool // declared without a body; Blocks is empty
+	Hidden   bool // a method declared private or protected
 	Params   []Param
 	Captures []Capture
 	Blocks   []*Block // Blocks[0] is the entry

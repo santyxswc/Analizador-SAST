@@ -35,6 +35,14 @@ type Analysis[F any] interface {
 	Transfer(block *ir.Block, in F) F
 }
 
+// Stopper is an optional part of an analysis that knows that control never
+// leaves some blocks the normal way: a block that calls a function which
+// always throws or exits. The state after such a block is not propagated
+// to its successors; its exception handlers still get it.
+type Stopper interface {
+	Stops(block *ir.Block) bool
+}
+
 // Refiner is an optional part of an analysis that learns from the way out
 // of a block: on the edge to the successor with index succ in the block's
 // terminator, the state is what Refine returns instead of the state after
@@ -67,6 +75,7 @@ func Solve[F any](fn *ir.Function, a Analysis[F]) (in []F, reached []bool, err e
 	// pending block first visits predecessors before successors, except
 	// around loops.
 	refiner, _ := a.(Refiner[F])
+	stopper, _ := a.(Stopper)
 	pending := &blockQueue{queued: make([]bool, n)}
 	in[0], reached[0] = a.Entry(), true
 	pending.add(0)
@@ -92,6 +101,9 @@ func Solve[F any](fn *ir.Function, a Analysis[F]) (in []F, reached []bool, err e
 			}
 		}
 		for i, s := range block.Term.Succs {
+			if stopper != nil && stopper.Stops(block) {
+				break
+			}
 			if refiner != nil {
 				propagateState(s, refiner.Refine(block, i, out))
 				continue

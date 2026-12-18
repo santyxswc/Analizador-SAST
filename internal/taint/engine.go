@@ -124,12 +124,13 @@ type Engine struct {
 	model *Model
 	prog  *program
 
-	sourceVars  map[string]*Source
+	sourceVars  map[string][]*Source // several sources may name one variable, each with its keys
 	sourceCalls map[matchKey][]*Source
 	sinks       map[matchKey][]*Sink
 	flows       map[matchKey][]*Flow
 	templates   map[matchKey][]*Template
 	guards      map[string][]*Guard // by function name
+	noReturn    map[string]bool     // functions that never return
 	withMethods map[string]bool     // methods that add data to a rendered template
 	classes     map[string]bool     // classes the model names
 
@@ -158,12 +159,13 @@ func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 	eng := &Engine{
 		model:       model,
 		prog:        newProgram(files),
-		sourceVars:  map[string]*Source{},
+		sourceVars:  map[string][]*Source{},
 		sourceCalls: map[matchKey][]*Source{},
 		sinks:       map[matchKey][]*Sink{},
 		flows:       map[matchKey][]*Flow{},
 		templates:   map[matchKey][]*Template{},
 		guards:      map[string][]*Guard{},
+		noReturn:    map[string]bool{},
 		withMethods: map[string]bool{},
 		classes:     map[string]bool{},
 
@@ -176,6 +178,9 @@ func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 		}
 		return matchKey{m.Kind, m.Name}
 	}
+	for _, name := range model.NoReturn {
+		eng.noReturn[name] = true
+	}
 	for i := range model.Guards {
 		g := &model.Guards[i]
 		eng.guards[g.Matcher.Name] = append(eng.guards[g.Matcher.Name], g)
@@ -183,7 +188,7 @@ func Analyze(model *Model, files []*ir.File) ([]domain.Finding, Stats) {
 	for i := range model.Sources {
 		s := &model.Sources[i]
 		for _, v := range s.Variables {
-			eng.sourceVars[v] = s
+			eng.sourceVars[v] = append(eng.sourceVars[v], s)
 		}
 		if s.Matcher.Kind != 0 {
 			eng.sourceCalls[key(s.Matcher)] = append(eng.sourceCalls[key(s.Matcher)], s)

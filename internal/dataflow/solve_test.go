@@ -187,3 +187,29 @@ func TestSolveRefinesEdges(t *testing.T) {
 		}
 	}
 }
+
+// stopped is assigned with a stopper: block 1 never hands control on.
+type stopped struct{ assigned }
+
+func (stopped) Stops(block *ir.Block) bool { return block.ID == 1 }
+
+func TestSolveStopsAtDeadEnds(t *testing.T) {
+	f := build(
+		&ir.Block{Instrs: set1("a"), Term: branch(1, 2)},
+		&ir.Block{Instrs: set1("b"), Term: jump(3), Handlers: []int{4}},
+		&ir.Block{Instrs: set1("c"), Term: jump(3)},
+		&ir.Block{Term: ret},
+		&ir.Block{Term: ret},
+	)
+	in, reached, err := Solve[set](f, stopped{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Block 3 is reached through block 2 only; the handler of block 1
+	// still sees what block 1 did.
+	for i, want := range []string{"", "a", "a", "a,c", "a,b"} {
+		if !reached[i] || names(in[i]) != want {
+			t.Errorf("block %d: reached=%v state=%q, want %q", i, reached[i], names(in[i]), want)
+		}
+	}
+}

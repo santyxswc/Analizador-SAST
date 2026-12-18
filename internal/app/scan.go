@@ -260,7 +260,7 @@ const maxSnippetBytes = 200
 //
 // It may be followed by rule ids, separated by spaces or commas; without
 // any, it silences every rule. Text after "--" is the reason and is not
-// read.
+// read. On the line above, the comment must be alone on its line.
 const SuppressMarker = "sink-php:ignore"
 
 // finish fills in the source line and the fingerprint of every finding and
@@ -295,14 +295,6 @@ func (s Scanner) finish(findings []domain.Finding, stats *Stats) []domain.Findin
 			kept = append(kept, f)
 			continue
 		}
-		if silenced(line, f.RuleID) {
-			stats.Suppressed++
-			continue
-		}
-		if above, ok := lineAt(domain.Location{Path: f.Location.Path, Start: domain.Position{Line: f.Location.Start.Line - 1}}); ok && silenced(above, f.RuleID) {
-			stats.Suppressed++
-			continue
-		}
 
 		// The fingerprint: where the data enters and where it is used,
 		// as text, so that lines moving up or down do not change it.
@@ -315,10 +307,21 @@ func (s Scanner) finish(findings []domain.Finding, stats *Stats) []domain.Findin
 		sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 		f.Fingerprint = hex.EncodeToString(sum[:12])
 		// The same text twice in a file gives the same hash: number them
-		// in report order, which is the order in the file.
+		// in report order, which is the order in the file. Silenced
+		// findings are numbered too, so that silencing one does not
+		// rename the others.
 		seen[f.Fingerprint]++
 		if n := seen[f.Fingerprint]; n > 1 {
 			f.Fingerprint = fmt.Sprintf("%s-%d", f.Fingerprint, n)
+		}
+
+		if silenced(line, f.RuleID, false) {
+			stats.Suppressed++
+			continue
+		}
+		if above, ok := lineAt(domain.Location{Path: f.Location.Path, Start: domain.Position{Line: f.Location.Start.Line - 1}}); ok && silenced(above, f.RuleID, true) {
+			stats.Suppressed++
+			continue
 		}
 		if s.Baseline[f.Fingerprint] {
 			stats.Baselined++
@@ -341,24 +344,56 @@ func squeeze(line string) string {
 	return strings.Join(strings.Fields(line), "")
 }
 
+// commentOpeners are the ways a line that holds only a comment may start,
+// in PHP, in HTML and in Blade.
+var commentOpeners = []string{"//", "#", "/*", "*", "<!--", "{{--", "<?php //", "<?php #", "<?php /*"}
+
 // silenced reports whether a source line carries a marker that covers the
-// rule.
-func silenced(line, rule string) bool {
-	_, rest, found := strings.Cut(line, SuppressMarker)
+// rule. alone asks for a line that holds nothing but the comment: a marker
+// at the end of a statement is about that statement, not the next one.
+//
+// The words after the marker that look like rule ids, with a "/" in them,
+// name the rules silenced; any other word is taken as part of the reason,
+// so that "sink-php:ignore the id is checked above" silences the line as
+// its author meant.
+func silenced(line, rule string, alone bool) bool {
+	before, rest, found := strings.Cut(line, SuppressMarker)
 	if !found {
 		return false
+	}
+	if alone {
+		before = strings.TrimSpace(before)
+		opens := false
+		for _, opener := range commentOpeners {
+			if before == opener {
+				opens = true
+			}
+		}
+		if !opens {
+			return false
+		}
+		// Nothing but the end of the comment may follow it.
+		for _, end := range []string{"*/", "-->", "--}}"} {
+			if _, tail, closed := strings.Cut(rest, end); closed {
+				if tail = strings.TrimSpace(tail); tail != "" && tail != "?>" {
+					return false
+				}
+				break
+			}
+		}
 	}
 	rest, _, _ = strings.Cut(rest, "--")
 	rest, _, _ = strings.Cut(rest, "*/")
 	rest, _, _ = strings.Cut(rest, "?>")
-	ids := strings.FieldsFunc(rest, func(r rune) bool { return r == ' ' || r == ',' || r == '\t' || r == '\r' })
-	if len(ids) == 0 {
-		return true
-	}
-	for _, id := range ids {
-		if id == rule {
+	ids := 0
+	for _, word := range strings.FieldsFunc(rest, func(r rune) bool { return r == ' ' || r == ',' || r == '\t' || r == '\r' }) {
+		if !strings.Contains(word, "/") {
+			continue
+		}
+		ids++
+		if word == rule {
 			return true
 		}
 	}
-	return false
+	return ids == 0
 }

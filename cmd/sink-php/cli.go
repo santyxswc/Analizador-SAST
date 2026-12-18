@@ -178,8 +178,8 @@ func newRulesCommand(stdout io.Writer) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				fmt.Fprintf(stdout, "ok: %d kinds, %d rules, %d sources, %d sinks, %d sanitizers and propagators\n",
-					len(model.KindNames), len(model.Rules), len(model.Sources), len(model.Sinks), len(model.Flows))
+				fmt.Fprintf(stdout, "ok: %d kinds, %d rules, %d sources, %d sinks, %d sanitizers and propagators, %d guards\n",
+					len(model.KindNames), len(model.Rules), len(model.Sources), len(model.Sinks), len(model.Flows), len(model.Guards))
 				return nil
 			},
 		},

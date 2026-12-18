@@ -83,10 +83,20 @@ func (a *analysis) findGuards() {
 	}
 	for _, blk := range a.fn.Blocks {
 		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
 			// A constant stored in an element of a source, as in
 			// $_GET['page'] = 'home', replaces what the request sent.
-			if dst := blk.Instrs[i].Dst; dst != nil && sourceElement(a, *dst) {
-				note(*dst)
+			if in.Dst != nil && sourceElement(a, *in.Dst) {
+				note(*in.Dst)
+			}
+			// abort(404) ends the request: what follows it in the code
+			// runs only when the check before it passed.
+			if in.Op == ir.OpCall && in.Call.Kind == ir.CallFunction && !in.Call.Partial && a.eng.noReturn[normName(in.Call.Name)] &&
+				len(a.eng.prog.function(normName(in.Call.Name), a.u.file)) == 0 {
+				if a.deadEnds == nil {
+					a.deadEnds = map[int]bool{}
+				}
+				a.deadEnds[blk.ID] = true
 			}
 		}
 		if blk.Term.Kind != ir.TermBranch || len(blk.Term.Succs) != 2 || blk.Term.Succs[0] == blk.Term.Succs[1] {
@@ -295,10 +305,12 @@ func (a *analysis) Refine(block *ir.Block, succ int, out state) state {
 			continue
 		}
 		// in_array($x, $list) says nothing when the request picks the
-		// list too.
+		// list too. A list that is a parameter or a property is taken as
+		// trusted: what it holds is the caller's business, and allow-lists
+		// are usually kept in exactly those places.
 		trusted := true
 		for _, v := range r.trusted {
-			if len(a.readRaw(e, v, r.span)) > 0 {
+			if len(a.readRaw(e, v, r.span).only(labelSource, a.all)) > 0 {
 				trusted = false
 			}
 		}
@@ -320,6 +332,9 @@ func (a *analysis) Refine(block *ir.Block, succ int, out state) state {
 	return e.m
 }
 
+// Stops reports whether control never leaves a block the normal way.
+func (a *analysis) Stops(block *ir.Block) bool { return a.deadEnds[block.ID] }
+
 // guarded removes from the taint read at a place the kinds a guard covers.
 func (a *analysis) guarded(e *env, p ir.Place, f fact) fact {
 	if len(f) == 0 || a.guardKeys == nil || !named(p) || a.guardKeys[a.key(p)] == nil {
@@ -331,17 +346,38 @@ func (a *analysis) guarded(e *env, p ir.Place, f fact) fact {
 	return f
 }
 
-// unguard forgets the guards about a variable that is being written: the
-// checks were about its old value.
+// unguard forgets the guards about a place that is being written: the
+// checks were about its old value. A write to one element named in the
+// code leaves the guards about the other elements alone; a write to the
+// whole variable, or through a key that is only known at run time, forgets
+// them all.
 func (a *analysis) unguard(e *env, dst ir.Place) {
 	if a.guardKeys == nil {
 		return
 	}
-	for _, key := range a.guardKeys[a.key(dst)] {
+	keys := a.guardKeys[a.key(dst)]
+	if len(keys) == 0 {
+		return
+	}
+	written := ""
+	if _, fixed := checkable(dst); fixed && len(dst.Path) > 0 {
+		written = guardPrefix + dst.String()
+	}
+	for _, key := range keys {
+		if written != "" && key != written && !partOf(key, written) && !partOf(written, key) {
+			continue
+		}
 		if _, ok := e.m[key]; ok {
 			e.set(key, cell{})
 		}
 	}
+}
+
+// partOf reports whether the place of guard key inner is an element or a
+// property of the place of key outer.
+func partOf(inner, outer string) bool {
+	rest, ok := strings.CutPrefix(inner, outer)
+	return ok && (strings.HasPrefix(rest, "[") || strings.HasPrefix(rest, "->") || strings.HasPrefix(rest, "::"))
 }
 
 // harmlessPattern reports whether a regular expression, written with its
@@ -428,6 +464,7 @@ func harmlessPattern(pattern string) bool {
 			if i < len(body) && body[i] == '^' {
 				return false // a negated class lets everything else through
 			}
+			first := i
 			for ; i < len(body) && body[i] != ']'; i++ {
 				c := body[i]
 				if c == '\\' {
@@ -442,6 +479,15 @@ func harmlessPattern(pattern string) bool {
 				if !harmless(c) {
 					return false
 				}
+				// A "-" between two characters makes a range, which lets
+				// through everything in between: [.-z] includes "<" and
+				// "/". Only ranges within the digits or within one case
+				// of the letters are accepted.
+				if c == '-' && i > first && i+1 < len(body) && body[i+1] != ']' {
+					if !sameRange(body[i-1], body[i+1]) || (i >= first+2 && body[i-2] == '\\') {
+						return false
+					}
+				}
 			}
 			if i >= len(body) {
 				return false
@@ -452,6 +498,20 @@ func harmlessPattern(pattern string) bool {
 		}
 	}
 	return true
+}
+
+// sameRange reports whether lo-hi is a range within the digits, the lower
+// case letters or the upper case letters.
+func sameRange(lo, hi byte) bool {
+	switch {
+	case lo >= '0' && lo <= '9':
+		return hi >= lo && hi <= '9'
+	case lo >= 'a' && lo <= 'z':
+		return hi >= lo && hi <= 'z'
+	case lo >= 'A' && lo <= 'Z':
+		return hi >= lo && hi <= 'Z'
+	}
+	return false
 }
 
 // isBareWord reports whether b is an ASCII letter, a digit or "_".

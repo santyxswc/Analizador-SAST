@@ -58,6 +58,7 @@ type analysis struct {
 	written map[string]bool   // top-level code: the variables it assigns
 
 	refine    map[int][]refinement // what the branch at the end of a block says, by block
+	deadEnds  map[int]bool         // blocks that call a function that never returns
 	guardKeys map[string][]string  // the guards there may be about each variable
 }
 
@@ -150,7 +151,7 @@ func (a *analysis) Entry() state {
 		entry := a.entryPoint()
 		for i, p := range a.fn.Params {
 			f := fact{{label: labelParam + i, kinds: a.all}}
-			if entry != nil && p.Class == "" && !numericTypes[strings.ToLower(strings.TrimPrefix(p.Type, "?"))] {
+			if entry != nil && fromRequest(p) {
 				// The framework fills this parameter from the request.
 				what := "`$" + p.Name + "`"
 				f = append(f, item{label: labelSource, from: origin{path: a.path, span: a.fn.Span}, kinds: entry.Kinds, why: &Step{
@@ -178,13 +179,30 @@ func (a *analysis) Transfer(block *ir.Block, in state) state {
 	return e.m
 }
 
-// numericTypes are the declared parameter types that cannot carry text.
-var numericTypes = map[string]bool{"int": true, "float": true, "bool": true}
+// requestTypes are the declared types a parameter filled from the URL can
+// have and still carry text of the request.
+var requestTypes = map[string]bool{"": true, "string": true, "mixed": true, "array": true, "iterable": true, "null": true}
+
+// fromRequest reports whether a parameter of an entry point may hold text
+// of the request: it is not declared with a class, which the framework
+// resolves to an object, nor with a numeric type.
+func fromRequest(p ir.Param) bool {
+	if p.Class != "" {
+		return false
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(strings.ToLower(p.Type), "?"), "|") {
+		if !requestTypes[strings.TrimSpace(part)] {
+			return false
+		}
+	}
+	return true
+}
 
 // entryPoint returns the model entry that makes the parameters of this
 // function request data, if any: a method of a class the framework calls.
 func (a *analysis) entryPoint() *EntryPoint {
-	if a.fn.Kind != ir.FuncMethod || a.fn.Class == "" || strings.HasPrefix(methodName(a.fn), "__") {
+	// The framework routes requests to public instance methods only.
+	if a.fn.Kind != ir.FuncMethod || a.fn.Class == "" || a.fn.Static || a.fn.Hidden || strings.HasPrefix(methodName(a.fn), "__") {
 		return nil
 	}
 	class := normName(a.fn.Class)
@@ -384,18 +402,19 @@ func (a *analysis) source(p ir.Place) *Source {
 	if p.Root != ir.RootVar {
 		return nil
 	}
-	s := a.eng.sourceVars[p.Name]
-	if s == nil || len(s.Keys) == 0 {
-		return s
-	}
-	for _, acc := range p.Path {
-		c, ok := acc.Key.(ir.Const)
-		if acc.Kind != ir.AccIndex || !ok || c.Kind != ir.ConstString {
-			continue
+	for _, s := range a.eng.sourceVars[p.Name] {
+		if len(s.Keys) == 0 {
+			return s
 		}
-		for _, key := range s.Keys {
-			if prefix, isPrefix := strings.CutSuffix(key, "*"); c.Text == key || isPrefix && strings.HasPrefix(c.Text, prefix) {
-				return s
+		for _, acc := range p.Path {
+			c, ok := acc.Key.(ir.Const)
+			if acc.Kind != ir.AccIndex || !ok || c.Kind != ir.ConstString {
+				continue
+			}
+			for _, key := range s.Keys {
+				if prefix, isPrefix := strings.CutSuffix(key, "*"); c.Text == key || isPrefix && strings.HasPrefix(c.Text, prefix) {
+					return s
+				}
 			}
 		}
 	}
