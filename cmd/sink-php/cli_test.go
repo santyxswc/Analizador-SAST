@@ -359,3 +359,39 @@ func TestFailOn(t *testing.T) {
 		}
 	}
 }
+
+// BenchmarkScan measures a whole scan: reading, parsing, lowering and the
+// taint analysis. It scans the test cases, or the directory named by
+// SINKPHP_CORPUS when a larger program is at hand:
+//
+//	SINKPHP_CORPUS=/path/to/laravel/framework go test ./cmd/sink-php -run '^$' -bench Scan -benchmem
+func BenchmarkScan(b *testing.B) {
+	root := os.Getenv("SINKPHP_CORPUS")
+	if root == "" {
+		root = casesDir
+	}
+	frontend, err := phpfrontend.New()
+	if err != nil {
+		b.Fatal(err)
+	}
+	model, err := rules.Builtin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: 4, Model: model}
+
+	var lines, files int
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		result, err := scanner.Scan(context.Background(), root)
+		if err != nil {
+			b.Fatal(err)
+		}
+		lines, files = result.Stats.Lines, result.Stats.Files
+	}
+	b.StopTimer()
+	seconds := b.Elapsed().Seconds() / float64(b.N)
+	b.ReportMetric(float64(lines)/seconds, "lines/s")
+	b.ReportMetric(float64(files), "files")
+}
