@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"runtime/pprof"
 
 	"github.com/spf13/cobra"
 
@@ -82,6 +83,35 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(newDumpCommand(stdout))
 	root.AddCommand(newRulesCommand(stdout))
 	return root
+}
+
+// startProfiles starts the profiles asked for and returns the function that
+// finishes them. Empty paths ask for nothing.
+func startProfiles(cpuPath, memPath string) (stop func(), err error) {
+	var cpuFile *os.File
+	if cpuPath != "" {
+		if cpuFile, err = os.Create(cpuPath); err != nil {
+			return nil, fmt.Errorf("create the CPU profile: %w", err)
+		}
+		if err := pprof.StartCPUProfile(cpuFile); err != nil {
+			cpuFile.Close()
+			return nil, fmt.Errorf("start the CPU profile: %w", err)
+		}
+	}
+	return func() {
+		if cpuFile != nil {
+			pprof.StopCPUProfile()
+			cpuFile.Close()
+		}
+		if memPath != "" {
+			// Not collecting first: the profile then shows what the scan
+			// still held at its end, garbage included in the totals.
+			if file, err := os.Create(memPath); err == nil {
+				_ = pprof.Lookup("allocs").WriteTo(file, 0)
+				file.Close()
+			}
+		}
+	}, nil
 }
 
 // readBaseline reads the fingerprints of an earlier SARIF report.
@@ -204,6 +234,8 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 		workers  int
 		ruleDirs []string
 		baseline string
+		cpuProf  string
+		memProf  string
 	)
 	cmd := &cobra.Command{
 		Use:   "scan <path>",
@@ -225,6 +257,11 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 			if workers < 1 {
 				return fmt.Errorf("--workers must be at least 1")
 			}
+			stopProfiles, err := startProfiles(cpuProf, memProf)
+			if err != nil {
+				return err
+			}
+			defer stopProfiles()
 
 			frontend, err := phpfrontend.New()
 			if err != nil {
@@ -265,6 +302,11 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().BoolVar(&stats, "stats", false, "print parse statistics to standard error")
 	cmd.Flags().StringArrayVar(&ruleDirs, "rules", nil, "directory with more rule files, added to the built-in ones (repeatable)")
 	cmd.Flags().StringVar(&baseline, "baseline", "", "SARIF report of an earlier scan: findings it already has are not reported")
+	cmd.Flags().StringVar(&cpuProf, "cpuprofile", "", "write a CPU profile of the scan to this file")
+	cmd.Flags().StringVar(&memProf, "memprofile", "", "write a heap profile to this file when the scan ends")
+	// The profiles are for working on the tool, not for using it.
+	_ = cmd.Flags().MarkHidden("cpuprofile")
+	_ = cmd.Flags().MarkHidden("memprofile")
 	cmd.Flags().IntVar(&workers, "workers", runtime.GOMAXPROCS(0), "number of files analyzed in parallel")
 	return cmd
 }
