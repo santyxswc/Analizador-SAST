@@ -73,6 +73,12 @@ const (
 	blockForelseEmpty = 'F' // a forelse after its @empty
 )
 
+// includeCall is the function the translator writes for a template that is
+// rendered from inside another one and sees its variables: @include and its
+// variants, and @extends. The Laravel model knows the name. Real Blade
+// compiles these to $__env->make(..., get_defined_vars()).
+const includeCall = "__blade_include"
+
 // opaqueCond stands for conditions whose value does not matter to the analysis (@auth, @can, @env...).
 const opaqueCond = "<?php if ($__cond): ?>"
 
@@ -386,19 +392,21 @@ func (t *bladeTranslator) directive(name string, span, args []byte, has bool) bo
 		t.close()
 		t.replace(span, "<?php endswitch; ?>")
 
-	case "include", "includeIf", "includeFirst", "extends", "component":
+	case "component":
 		t.replace(span, "<?php echo view(", a, ")->render(); ?>")
+	case "include", "includeIf", "includeFirst", "extends":
+		t.replace(span, "<?php echo ", includeCall, "(", a, ")->render(); ?>")
 	case "includeWhen", "includeUnless":
 		parts := t.splitArgs(args)
 		if len(parts) < 2 {
-			t.replace(span, "<?php echo view(", a, ")->render(); ?>")
+			t.replace(span, "<?php echo ", includeCall, "(", a, ")->render(); ?>")
 			return true
 		}
 		cond, rest := string(parts[0]), string(args[len(parts[0])+1:])
 		if name == "includeUnless" {
 			cond = "!(" + cond + ")"
 		}
-		t.replace(span, "<?php if (", cond, ") echo view(", rest, ")->render(); ?>")
+		t.replace(span, "<?php if (", cond, ") echo ", includeCall, "(", rest, ")->render(); ?>")
 	case "each":
 		t.each(span, args)
 

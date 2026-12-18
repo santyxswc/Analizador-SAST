@@ -95,17 +95,17 @@ var bladeCases = []struct {
 	{"switch at end of input", `@switch($t)`, `<?php switch ($t): ?>`},
 
 	// Includes and layouts.
-	{"include", `@include('user.card', ['user' => $u])`, `<?php echo view('user.card', ['user' => $u])->render(); ?>`},
-	{"include multi-line", "@include('v', [\n  'a' => $b,\n])x", "<?php echo view('v', [\n  'a' => $b,\n])->render(); ?>x"},
-	{"includeIf", `@includeIf('v')`, `<?php echo view('v')->render(); ?>`},
-	{"includeWhen", `@includeWhen($ok, 'v', ['a' => $b])`, `<?php if ($ok) echo view( 'v', ['a' => $b])->render(); ?>`},
-	{"includeUnless", `@includeUnless($ok, 'v')`, `<?php if (!($ok)) echo view( 'v')->render(); ?>`},
-	{"includeWhen multi-line condition", "@includeWhen(f($a,\n$b), 'v')x", "<?php if (f($a,\n$b)) echo view( 'v')->render(); ?>x"},
-	{"includeFirst", `@includeFirst(['a', 'b'], ['x' => $y])`, `<?php echo view(['a', 'b'], ['x' => $y])->render(); ?>`},
+	{"include", `@include('user.card', ['user' => $u])`, `<?php echo __blade_include('user.card', ['user' => $u])->render(); ?>`},
+	{"include multi-line", "@include('v', [\n  'a' => $b,\n])x", "<?php echo __blade_include('v', [\n  'a' => $b,\n])->render(); ?>x"},
+	{"includeIf", `@includeIf('v')`, `<?php echo __blade_include('v')->render(); ?>`},
+	{"includeWhen", `@includeWhen($ok, 'v', ['a' => $b])`, `<?php if ($ok) echo __blade_include( 'v', ['a' => $b])->render(); ?>`},
+	{"includeUnless", `@includeUnless($ok, 'v')`, `<?php if (!($ok)) echo __blade_include( 'v')->render(); ?>`},
+	{"includeWhen multi-line condition", "@includeWhen(f($a,\n$b), 'v')x", "<?php if (f($a,\n$b)) echo __blade_include( 'v')->render(); ?>x"},
+	{"includeFirst", `@includeFirst(['a', 'b'], ['x' => $y])`, `<?php echo __blade_include(['a', 'b'], ['x' => $y])->render(); ?>`},
 	{"each", `@each('item', $items, 'item')`, `<?php echo view('item', [ 'item' => $items])->render(); ?>`},
 	{"each with empty view", `@each('item', $items, 'item', 'none')`,
 		`<?php echo view('item', [ 'item' => $items])->render(); echo view( 'none')->render(); ?>`},
-	{"extends", `@extends('layouts.app')`, `<?php echo view('layouts.app')->render(); ?>`},
+	{"extends", `@extends('layouts.app')`, `<?php echo __blade_include('layouts.app')->render(); ?>`},
 	{"component", `@component('alert', ['t' => $t])x @endcomponent`, `<?php echo view('alert', ['t' => $t])->render(); ?>x `},
 	{"slot", `@slot('title')T @endslot`, `T `},
 
@@ -287,8 +287,8 @@ func TestBladeTranslationParses(t *testing.T) {
 	for _, want := range []string{
 		"echo($bio)",
 		"call e($user->name)",
-		"call view(\"comments.item\"",
-		"call view(\"layouts.app\")",
+		"call __blade_include(\"comments.item\"",
+		"call __blade_include(\"layouts.app\")",
 		"call json_encode($settings)",
 	} {
 		if !strings.Contains(ir, want) {

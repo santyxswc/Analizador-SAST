@@ -1188,7 +1188,11 @@ func (a *analysis) render(e *env, in *ir.Instr, k matchKey, class string, args [
 			}
 			handled = true
 			if name, ok := constString(in.Args, t.NameArg); ok {
-				targets = append(targets, a.templateFiles(t, name)...)
+				found := a.templateFiles(t, name)
+				targets = append(targets, found...)
+				if t.Scope {
+					a.handData(found, e.m)
+				}
 			}
 			if t.DataArg >= 0 && t.DataArg < len(in.Args) {
 				data = t.DataArg

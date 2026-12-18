@@ -54,6 +54,13 @@ func addLaravel(m *taint.Model) {
 		view("laravel.view.make", taint.Matcher{Kind: taint.MatchMethod, Class: "view", Name: "make"}),
 		view("laravel.view.facade.make", taint.Matcher{Kind: taint.MatchMethod, Class: `illuminate\support\facades\view`, Name: "make"}),
 	)
+	// A template rendered from inside another one: the Blade translator
+	// of the frontend writes @include and @extends as calls to this
+	// function. Such a template sees the variables of the one that
+	// renders it, besides the data it is given.
+	include := view("laravel.blade.include", taint.Matcher{Kind: taint.MatchFunction, Name: "__blade_include"})
+	include.Scope = true
+	m.Templates = append(m.Templates, include)
 
 	for _, class := range controllerClasses {
 		// Route parameters arrive as the arguments of controller actions.

@@ -124,6 +124,10 @@ type Template struct {
 	// with('key', $value) or with([...]). Empty when there is none.
 	With string
 
+	// Scope says that the template also sees the variables in scope at
+	// the call, as a template included from another template does.
+	Scope bool
+
 	// Dirs are the directories templates live in, and Extensions the file
 	// extensions tried, in order. Dots in a template name are directories.
 	Dirs       []string

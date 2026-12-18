@@ -12,3 +12,6 @@
         <p>{{ $bio }}</p>
     @endif
 @endsection
+
+{{-- A partial without data of its own sees the variables of this view. --}}
+@include('profile.footer')
