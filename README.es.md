@@ -68,6 +68,7 @@ Cada hallazgo lleva su traza, desde la fuente y por cada paso de propagación ha
 - **Entre piezas de código.** Funciones, métodos y llamadas estáticas, dentro de un archivo y entre archivos. Se siguen `include` y `require` cuando la ruta es constante o tiene un directorio constante.
 - **Tipos de taint.** Un valor puede ser seguro para HTML y seguir siendo peligroso para SQL. `htmlspecialchars` limpia el tipo HTML y deja el tipo SQL; `intval` limpia ambos.
 - **Sanitizadores.** Las funciones de escape y de conversión limpian los tipos que protegen. Las consultas preparadas no son sanitizadores: concatenar dentro de `prepare()` sigue siendo inyección.
+- **Contexto de comillas en SQL.** `mysqli_real_escape_string` y `addslashes` protegen un valor solo entre comillas. `"WHERE n = '$id'"` queda limpio y `"WHERE id = $id"` se reporta, con un paso de traza que dice que el valor se colocó fuera de comillas.
 - **Guardas de validación.** En la rama donde pasó una verificación, el valor se trata como seguro: `is_numeric` y las demás verificaciones de tipo, `in_array` contra una lista de confianza, una expresión regular anclada, la comparación con constantes.
 - **Campos.** Los elementos de arreglos y las propiedades de objetos se siguen un nivel de profundidad.
 - **Laravel.** Entrada de la petición, SQL crudo en `DB::` y los métodos `*Raw` del query builder, parámetros de acciones de controladores y los datos que se pasan a las vistas.
@@ -190,7 +191,7 @@ sink-php no es sólido (sound) ni pretende serlo. Cero hallazgos no significa qu
 
 - No hay flujos de segundo orden: los datos leídos de una base de datos, una sesión o un archivo no son una fuente.
 - No analiza XSS en el DOM ni JavaScript.
-- No se siguen el contexto HTML ni el contexto de comillas en SQL. Un valor escapado para una cadena entre comillas y luego usado sin comillas se trata como seguro.
+- No se sigue el contexto HTML. El contexto de comillas en SQL se lee solo donde una cadena se construye con `.`, `.=` o interpolación: `sprintf`, `str_replace` y `strtr` no se leen, así que un valor escapado para una cadena entre comillas y colocado por ellas se trata como seguro. Solo cuentan las comillas simples y dobles, y los comentarios SQL no se interpretan.
 - No entiende la validación hecha mediante variables auxiliares ni validadores definidos por el usuario.
 - Las funciones dinámicas se aproximan: `$$x`, `eval`, reflexión, llamadas dinámicas e includes sin directorio constante.
 - No se siguen referencias ni alias (`&$x`).
@@ -208,11 +209,11 @@ Hecho:
 - Fuentes y sumideros de Laravel, traducción de Blade y flujos de controlador a vista.
 - Comentarios de supresión, línea base, huellas y la GitHub Action.
 - Evaluación sobre DVWA.
+- Contexto de comillas en SQL para las funciones de escape.
 
 Siguiente:
 
 - Benchmark contra Psalm y Semgrep CE sobre CVE reales.
-- Contexto de comillas en SQL.
 - Un modelo de almacenamiento para flujos de segundo orden.
 - Releases firmados y la 1.0.
 

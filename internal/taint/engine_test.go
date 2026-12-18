@@ -550,6 +550,7 @@ func TestQuotedContext(t *testing.T) {
 		{"backticks quote names, not values", esc + "mysqli_query($c, \"SELECT a FROM t ORDER BY `$id`\");", []string{at(3, sqli)}},
 		{"an escaped quote does not close the literal", esc + "mysqli_query($c, \"SELECT a FROM t WHERE n = 'it\\\\'s $id'\");", nil},
 		{"quotes opened and closed in other statements", esc + "$q = \"SELECT a FROM t WHERE n = '\";\n$q .= $id;\n$q .= \"'\";\nmysqli_query($c, $q);", nil},
+		{"quotes opened and closed in a property", esc + "$o->q = \"SELECT a FROM t WHERE n = '\";\n$o->q .= $id;\n$o->q .= \"'\";\nmysqli_query($c, $o->q);", nil},
 		{"query built in pieces", esc + "$q = 'SELECT a FROM t WHERE 1';\n$q .= \" AND n LIKE '%\" . $id . \"%'\";\nmysqli_query($c, $q);\n$q .= ' ORDER BY ' . $id;\nmysqli_query($c, $q);",
 			[]string{at(7, sqli)}},
 		{"a fragment that is quoted later", esc + "$name = 'user_' . $id;\nmysqli_query($c, \"SELECT a FROM t WHERE n = '$name'\");", nil},

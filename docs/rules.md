@@ -56,7 +56,7 @@ rules:
 | `id` | yes | Lower case letters, digits, `-` and `_`, starting with a letter. |
 | `description` | no | Prose. |
 
-A model has at most 32 kinds.
+A model has at most 16 kinds.
 
 `rules`, one per kind:
 
@@ -206,10 +206,31 @@ propagators:
 | --- | --- | --- |
 | `id`, matcher, `unknown-receiver` | as above | as above |
 | `removes` | required: `all` or a non-empty list of kinds | not accepted |
+| `within` | optional: `quotes` | not accepted |
 | `from` | `arg[N]`, `arg[*]` or `receiver`. Default `arg[*]`. | Same, but required. |
 | `to` | `return`, `receiver` or `arg[N]`. Default `return`. | Same. Default `return`. |
 
 A flow to `receiver` is a weak write: it adds taint to the receiver and removes nothing from it.
+
+**Escaping for a quoted literal.** `mysqli_real_escape_string` makes a value safe between quotes and nowhere else: `"WHERE id = $id"` is an injection whatever was escaped. A sanitizer with `within: quotes` says so. The kinds in `removes` are then removed only where the result is placed between quotes in a string that is being built. Where it is placed outside quotes, or reaches a sink without being placed in any string, it is tainted as before.
+
+```yaml
+sanitizers:
+  - id: php.mysqli-real-escape-string
+    function: mysqli_real_escape_string
+    from: arg[1]
+    removes: [sql]
+    within: quotes
+```
+
+`quotes` is the only value. Single and double quotes count; backticks do not. Any other value is an error, and so is `within` on a propagator, a guard or any other entry:
+
+```console
+$ sink-php rules validate bad
+sink-php: bad/a.yaml:7:13: within is quotes, found "tags"
+```
+
+The shipped SQL pack marks `mysqli_real_escape_string`, `mysql_real_escape_string`, `mysql_escape_string`, `addslashes`, `pg_escape_string`, `sqlite_escape_string`, `mysqli::real_escape_string`, `mysqli::escape_string` and `SQLite3::escapeString`. `pg_escape_literal` and `PDO::quote` add the quotes themselves and are plain sanitizers. How the engine reads the string, and what it does not see, is in [Quoting context](design.md#quoting-context).
 
 A flow to `arg[N]` is for a function that fills an argument passed by reference. The argument at that position, when it is a variable, is written with the taint of the `from` position. `arg[*]` is not accepted as `to`. The PHP pack describes four such functions:
 
@@ -400,6 +421,6 @@ Version 1 has no key for these. The Laravel pack needs them, so they are written
 * **Functions that never return.** Functions that throw or end the request, such as `abort()` and `dd()`. The code after a check whose failing branch calls one is reached only when the check passed. A user pack has no way to add one.
 * **Object sources.** A class whose properties and elements hold request data, such as `$request->name`.
 
-Besides these, a user pack cannot disable or change a shipped entry, cannot make a sanitizer depend on the value of an argument (`htmlspecialchars($x, ENT_NOQUOTES)`), cannot undo a sanitizer (`html_entity_decode`). See [ADR 0003](adr/0003-rule-format.md) for the full list.
+Besides these, a user pack cannot disable or change a shipped entry, cannot make a sanitizer depend on the value of an argument (`htmlspecialchars($x, ENT_NOQUOTES)`), cannot name any context other than quotes (`within` takes no other value, so there is no way to say that a value is safe in an HTML attribute but not in a script), cannot undo a sanitizer (`html_entity_decode`). See [ADR 0003](adr/0003-rule-format.md) for the full list.
 
 Two things the ADR describes are not in the tool yet: the `sink-php rules test` command with its `// expect:` fixtures, and the JSON Schema for editors. The only checker today is `sink-php rules validate`. The ADR also says that findings that rely on `unknown-receiver: match` carry a lower confidence. Findings do not carry one yet.

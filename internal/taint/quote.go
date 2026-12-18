@@ -276,8 +276,16 @@ func (a *analysis) concat(e *env, in *ir.Instr) fact {
 		}
 		out = join(out, f)
 		end := quoteNone
-		if p, ok := v.(ir.Place); ok && len(p.Path) == 0 {
-			end = a.u.ends[a.key(p)] // a variable of another scope is taken to be whole
+		if p, ok := v.(ir.Place); ok {
+			switch {
+			case len(p.Path) == 0:
+				end = a.u.ends[a.key(p)] // a variable of another scope is taken to be whole
+			case i == 0:
+				// The text so far is kept in a property or an element,
+				// which findEnds does not follow: it may leave a quote
+				// open.
+				end = quoteUnknown
+			}
 		}
 		s = after(s, end)
 	}

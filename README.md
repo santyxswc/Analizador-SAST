@@ -68,6 +68,7 @@ Every finding carries its trace, from the source through each propagation step t
 - **Across code.** Functions, methods and static calls, within a file and between files. `include` and `require` are followed when the path is constant or has a constant directory.
 - **Kinds of taint.** A value can be safe for HTML and still dangerous for SQL. `htmlspecialchars` clears the HTML kind and leaves the SQL kind; `intval` clears both.
 - **Sanitizers.** Escaping and casting functions clear the kinds they protect. Prepared statements are not sanitizers: concatenating into `prepare()` is still injection.
+- **SQL quoting context.** `mysqli_real_escape_string` and `addslashes` protect a value between quotes only. `"WHERE n = '$id'"` is clean and `"WHERE id = $id"` is reported, with a trace step that says the value was placed outside quotes.
 - **Validation guards.** On the branch where a check passed, the value is treated as safe: `is_numeric` and the other type checks, `in_array` against a trusted list, an anchored regular expression, a comparison with constants.
 - **Fields.** Array elements and object properties are tracked one level deep.
 - **Laravel.** Request input, `DB::` raw SQL and the `*Raw` query builder methods, controller action parameters, and the data passed to views.
@@ -190,7 +191,7 @@ sink-php is not sound and does not claim to be. No findings does not mean the co
 
 - No second-order flows: data read back from a database, a session or a file is not a source.
 - No DOM XSS or JavaScript analysis.
-- HTML context and SQL quoting context are not tracked. A value escaped for a quoted string and then used without quotes is treated as safe.
+- HTML context is not tracked. SQL quoting context is read only where a string is built with `.`, `.=` or interpolation: `sprintf`, `str_replace` and `strtr` are not read, so a value escaped for a quoted string and placed by them is treated as safe. Only single and double quotes count, and SQL comments are not parsed.
 - Validation through helper variables or user-defined validators is not understood.
 - Dynamic features are approximated: `$$x`, `eval`, reflection, dynamic calls, and includes without a constant directory.
 - References and aliasing (`&$x`) are not tracked.
@@ -208,11 +209,11 @@ Done:
 - Laravel sources and sinks, Blade translation and controller-to-view flows.
 - Suppression comments, baseline, fingerprints and the GitHub Action.
 - Evaluation on DVWA.
+- SQL quoting context for escaping functions.
 
 Next:
 
 - Benchmark against Psalm and Semgrep CE on real CVEs.
-- SQL quoting context.
 - A store model for second-order flows.
 - Signed releases and 1.0.
 

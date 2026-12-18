@@ -15,9 +15,9 @@ What was measured:
 
 | Item | Value |
 |------|-------|
-| Tool | `sink-php` v0.2.0 |
+| Tool | `sink-php` at the commit after v0.2.0 that adds quoting context |
 | Target | DVWA, upstream `master`, commit `5c41a21910ff71d9aabfa356193c2fb9af035661` (2026-12-11) |
-| Date | 2026-12-17 |
+| Date | 2026-12-18 |
 | Command | `sink-php scan . --stats -o dvwa-eval.txt`, run from the DVWA root |
 | Rules | the built-in pack: `php/sql-injection`, `php/reflected-xss`, `php/command-injection`, `php/file-inclusion`, `php/path-traversal`, `php/code-injection`, `php/unsafe-deserialization` |
 | Sources | `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`; the request-controlled keys of `$_SERVER` (`HTTP_*`, `REQUEST_URI`, `PHP_SELF`, ...); `$_FILES[...]['name']`, `['type']` and `['full_path']`; `file_get_contents('php://input')` and `fopen('php://input')` |
@@ -40,35 +40,34 @@ behaves on this code, not on PHP applications in general.
 
 ## Summary
 
-Precision (76 findings):
+Precision (79 findings):
 
 | Verdict | Count |
 |---------|-------|
-| TP | 52 |
+| TP | 55 |
 | True flow, low impact | 12 |
 | FP | 12 |
-| **Total** | **76** |
-| Precision, TP only | 52 / 76 = 68.4% |
-| Precision, TP and true flows | 64 / 76 = 84.2% |
+| **Total** | **79** |
+| Precision, TP only | 55 / 79 = 69.6% |
+| Precision, TP and true flows | 67 / 79 = 84.8% |
 
 Recall (in-scope intended weaknesses, module x level, low/medium/high only):
 
 | Item | Count |
 |------|-------|
 | In-scope units | 25 |
-| Detected | 17 |
-| Missed | 8 |
-| **Recall** | **17 / 25 = 68.0%** |
-| Recall without stored and DOM XSS (out of scope by design, 6 units) | 17 / 19 = 89.5% |
+| Detected | 18 |
+| Missed | 7 |
+| **Recall** | **18 / 25 = 72.0%** |
+| Recall without stored and DOM XSS (out of scope by design, 6 units) | 18 / 19 = 94.7% |
 
 Scope: a unit is in scope when the module's intended weakness is an injection
 flaw that one of the seven rules names, and the attacker's data reaches the
 sink by taint from a modelled source within one request. The 25 units are:
 `exec`, `fi`, `sqli`, `sqli_blind`, `xss_r`, `xss_s`, `xss_d` and `csp` at
-three levels each (24), and `api` at high (1). The 8 misses are `sqli` medium
-and high, `xss_s` low, medium and high, and `xss_d` low, medium and high.
-`sqli_blind` medium counts as detected, but only its SQLite branch was
-reported (see [Misses](#misses)).
+three levels each (24), and `api` at high (1). The 7 misses are `sqli` high,
+`xss_s` low, medium and high, and `xss_d` low, medium and high (see
+[Misses](#misses)).
 
 Real flaws that are not the intended weakness of their module are not counted
 in recall. Many TPs are of this kind: SQL injection in `brute`, `bac` and
@@ -132,7 +131,7 @@ source itself (for example `cryptography/source/low.php:52` for a
 | api/src/UserController.php:295 | `php://input` (UserController.php:161) | FP | API `user` create. Same. |
 | api/src/UserController.php:295 | `php://input` (UserController.php:215) | FP | API `user` update. Same. |
 
-### php/sql-injection (11)
+### php/sql-injection (14)
 
 | Location | Source | Verdict | Reason |
 |----------|--------|---------|--------|
@@ -142,9 +141,12 @@ source itself (for example `cryptography/source/low.php:52` for a
 | brute/source/low.php:13 | `$_GET['username']` | TP | Brute Force, low. Quoted string built from raw input. Not the module's intended weakness, but real. |
 | sqli/source/low.php:11 | `$_REQUEST['id']` | TP | SQL Injection, low (MySQL branch). |
 | sqli/source/low.php:34 | `$_REQUEST['id']` | TP | SQL Injection, low (SQLite branch). |
+| sqli/source/medium.php:12 | `$_POST['id']` (line 5) | TP | SQL Injection, medium (MySQL branch). `mysqli_real_escape_string` at line 7, then `WHERE user_id = $id` without quotes at line 11: `1 OR 1=1` has nothing to escape and returns every row. |
+| sqli/source/medium.php:30 | `$_POST['id']` (line 5) | TP | SQL Injection, medium (SQLite branch). Same query text, same escape, on the SQLite connection. |
 | sqli_blind/source/low.php:13 | `$_GET['id']` | TP | Blind SQL Injection, low (MySQL branch). |
 | sqli_blind/source/low.php:34 | `$_GET['id']` | TP | Blind SQL Injection, low (SQLite branch). |
-| sqli_blind/source/medium.php:36 | `$_POST['id']` | TP | Blind SQL Injection, medium (SQLite branch). The escape at line 10 is inside the MySQL `case` only. |
+| sqli_blind/source/medium.php:15 | `$_POST['id']` (line 5) | TP | Blind SQL Injection, medium (MySQL branch, the default). Escaped at line 10, used without quotes at line 13. |
+| sqli_blind/source/medium.php:36 | `$_POST['id']` | TP | Blind SQL Injection, medium (SQLite branch). The escape at line 10 is inside the MySQL `case` only, so nothing is escaped here. |
 | sqli_blind/source/high.php:13 | `$_COOKIE['id']` | TP | Blind SQL Injection, high (MySQL branch). The attacker sets the cookie through `cookie-input.php`. |
 | sqli_blind/source/high.php:35 | `$_COOKIE['id']` | TP | Blind SQL Injection, high (SQLite branch). |
 
@@ -210,10 +212,10 @@ hand. Weak filters that can still be bypassed count as present.
 | fi | medium | yes | yes | Non-recursive `str_replace`. |
 | fi | high | yes | yes | `fnmatch("file*")` allows `file://`. |
 | sqli | low | yes | yes | |
-| sqli | medium | yes | **no** | `mysqli_real_escape_string` on a value used without quotes. |
+| sqli | medium | yes | yes | Both branches. `mysqli_real_escape_string` on a value used without quotes; the trace says it is placed outside quotes. |
 | sqli | high | yes | **no** | Value read from `$_SESSION`, written by another request. |
 | sqli_blind | low | yes | yes | |
-| sqli_blind | medium | yes | partly | SQLite branch reported; the MySQL branch (the default) escapes without quotes and was missed. Counted as detected. |
+| sqli_blind | medium | yes | yes | Both branches. The MySQL branch (the default) escapes a value used without quotes; the SQLite branch does not escape. |
 | sqli_blind | high | yes | yes | Cookie source. |
 | xss_r | low | yes | yes | |
 | xss_r | medium | yes | yes | |
@@ -340,23 +342,15 @@ its output is often placed in an HTML page.
 
 ## Misses
 
-### Escaping trusted regardless of quoting (sqli medium, sqli_blind medium MySQL branch)
+### Escaped values placed by a format string (not in DVWA, not counted)
 
-`mysqli_real_escape_string` is modelled as removing the `sql` kind in every
-context. It only protects a value placed inside quotes. Here the value is a
-number position without quotes, so `1 OR 1=1` passes untouched.
-
-```php
-// vulnerabilities/sqli/source/medium.php:7-11
-$id = mysqli_real_escape_string($GLOBALS["___mysqli_ston"], $id);
-...
-$query  = "SELECT first_name, last_name FROM users WHERE user_id = $id;";
-```
-
-The rule pack documents this as a deliberate choice (`rules/php/sql.yaml`).
-Feature that would address it: track the quoting context of the string being
-built, and keep the `sql` kind when an escaped value is concatenated outside a
-quoted literal.
+A value escaped for a quoted literal and placed outside quotes is reported
+when the string is built with `.`, `.=` or interpolation. It is not reported
+when `sprintf`, `vsprintf`, `str_replace` or `strtr` places it: those calls
+are not read as building a string, so the value keeps its escaped state and
+`$q = sprintf('... WHERE id = %d', $id)` is clean. DVWA does not do this. The
+other limits of the quoting context are in
+[Quoting context](design.md#quoting-context).
 
 ### Session as a source, written by another request (sqli high)
 
@@ -423,19 +417,20 @@ request chose", which is a file inclusion in all but name.
 
 The first run of this evaluation used an earlier state of the tool, before
 validation guards and before the sources beyond the four request arrays, with
-the same DVWA commit.
+the same DVWA commit. The column "v0.2.0" is the tag of that name. The column
+"Quoting context" is the commit after it that adds quoting context.
 
-| Item | First run | v0.2.0 |
-|------|-----------|-----------|
-| Findings | 66 | 76 |
-| TP | 41 | 52 |
-| True flow, low impact | 13 | 12 |
-| FP | 12 | 12 |
-| Precision, TP only | 62.1% | 68.4% |
-| Precision, TP and true flows | 81.8% | 84.2% |
-| Detected units | 16 / 25 | 17 / 25 |
-| Recall | 64.0% | 68.0% |
-| Recall without stored and DOM XSS | 84.2% | 89.5% |
+| Item | First run | v0.2.0 | Quoting context |
+|------|-----------|-----------|-----------|
+| Findings | 66 | 76 | 79 |
+| TP | 41 | 52 | 55 |
+| True flow, low impact | 13 | 12 | 12 |
+| FP | 12 | 12 | 12 |
+| Precision, TP only | 62.1% | 68.4% | 69.6% |
+| Precision, TP and true flows | 81.8% | 84.2% | 84.8% |
+| Detected units | 16 / 25 | 17 / 25 | 18 / 25 |
+| Recall | 64.0% | 68.0% | 72.0% |
+| Recall without stored and DOM XSS | 84.2% | 89.5% | 94.7% |
 
 * Validation guards (`is_numeric`, `in_array` with a constant list, anchored
   `preg_match`): 7 FPs removed (`bac` medium 4, `exec` impossible 2, `fi`
@@ -451,13 +446,19 @@ the same DVWA commit.
 * `php://input` source: 2 TPs added (`api` high command injection, which
   turns that unit into detected, and `authbypass` SQL injection) and 5 FPs
   added (JSON API responses).
+* Quoting context: 3 TPs added, all SQL
+  injection. `sqli` medium (MySQL and SQLite branches, lines 12 and 30) and
+  `sqli_blind` medium (MySQL branch, line 15) escape the id with
+  `mysqli_real_escape_string` and use it without quotes. `sqli` medium and
+  `sqli_blind` medium turn into detected. The other 76 findings and their
+  verdicts are the same.
 
 ## Reproducing
 
 ```sh
 # Build the tool.
 git clone https://github.com/santyxswc/sink-php.git
-git -C sink-php checkout v0.2.0
+git -C sink-php checkout main
 cd sink-php
 go build -o sink-php-eval ./cmd/sink-php
 cd ..
@@ -475,5 +476,6 @@ cd DVWA
 ../sink-php/sink-php-eval dump ir vulnerabilities/sqli/source/medium.php
 ```
 
-The report should list 76 findings in 176 files. Every finding was reviewed
-by hand.
+The report should list 79 findings in 176 files. Building the tag `v0.2.0`
+instead gives the 76 findings without the three of quoting context. Every
+finding was reviewed by hand.
