@@ -16,7 +16,7 @@ Building needs Go and a C compiler, because the parser is linked through cgo.
 $ go build -o sink-php ./cmd/sink-php
 ```
 
-Releases after v0.2.0 also carry a Linux x86-64 binary, built by the release workflow, with its SHA-256, a CycloneDX bill of materials and signed attestations of both. To check a download against the workflow that built it:
+Releases from v0.3.0 on also carry a Linux x86-64 binary, built by the release workflow, with its SHA-256, a CycloneDX bill of materials and signed attestations of both. To check a download against the workflow that built it:
 
 ```console
 $ sha256sum --check --ignore-missing checksums.txt

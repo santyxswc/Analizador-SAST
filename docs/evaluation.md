@@ -15,7 +15,7 @@ What was measured:
 
 | Item | Value |
 |------|-------|
-| Tool | `sink-php` at the commit after v0.2.0 that adds quoting context |
+| Tool | `sink-php` v0.3.0 |
 | Target | DVWA, upstream `master`, commit `5c41a21910ff71d9aabfa356193c2fb9af035661` (2026-12-11) |
 | Date | 2026-12-18 |
 | Command | `sink-php scan . --stats -o dvwa-eval.txt`, run from the DVWA root |
@@ -417,10 +417,10 @@ request chose", which is a file inclusion in all but name.
 
 The first run of this evaluation used an earlier state of the tool, before
 validation guards and before the sources beyond the four request arrays, with
-the same DVWA commit. The column "v0.2.0" is the tag of that name. The column
-"Quoting context" is the commit after it that adds quoting context.
+the same DVWA commit. The columns "v0.2.0" and "v0.3.0" are the tags of those names; v0.3.0 adds
+quoting context.
 
-| Item | First run | v0.2.0 | Quoting context |
+| Item | First run | v0.2.0 | v0.3.0 |
 |------|-----------|-----------|-----------|
 | Findings | 66 | 76 | 79 |
 | TP | 41 | 52 | 55 |
