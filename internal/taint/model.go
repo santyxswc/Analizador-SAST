@@ -1,0 +1,235 @@
+/*
+ * @file model.go
+ * @brief Taint model the engine consumes: kinds, finding rules, sources, sinks and flows (sanitizers and
+ * propagators), with the matchers that tie them to calls. Loaded from rule files by an adapter (ADR 0003).
+ * @author Santiago Caicedo
+ */
+
+// Package taint is the taint analysis: a forward dataflow analysis over the
+// IR that follows untrusted data from sources to sinks. It knows nothing
+// about PHP syntax or about rule files; a Model tells it what the sources,
+// sinks, sanitizers and propagators are.
+package taint
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/santyxswc/sink-php/internal/domain"
+)
+
+// MaxKinds is the largest number of taint kinds a model may declare.
+const MaxKinds = 32
+
+// Kinds is a set of taint kinds, one bit per kind declared in the model.
+type Kinds uint32
+
+// Has reports whether the set contains every kind of other.
+func (k Kinds) Has(other Kinds) bool { return k&other == other }
+
+// MatcherKind tells what a matcher matches.
+type MatcherKind uint8
+
+// Kinds of matchers.
+const (
+	MatchFunction  MatcherKind = iota + 1 // a global function, by name
+	MatchMethod                           // a method, by class and name; static calls and "new" included
+	MatchConstruct                        // a language construct: echo, print, exit, eval, include, shell_exec
+)
+
+// Matcher selects the calls a model entry applies to. Names are stored the
+// way PHP compares them: lower case, without a leading backslash.
+type Matcher struct {
+	Kind MatcherKind
+
+	// Name is the function, method or construct name, in lower case. The
+	// constructor is the method "__construct".
+	Name string
+
+	// Class is the class of a method matcher, in lower case. The entry
+	// applies to the class and to everything that extends or implements it.
+	Class string
+
+	// UnknownReceiver makes a method matcher apply also when the type of
+	// the receiver could not be resolved. Findings that depend on it carry
+	// lower confidence.
+	UnknownReceiver bool
+}
+
+// PositionKind tells which part of a call a position refers to.
+type PositionKind uint8
+
+// Kinds of positions.
+const (
+	PosArg      PositionKind = iota + 1 // one argument, by index
+	PosAllArgs                          // every argument
+	PosReceiver                         // the object a method is called on
+	PosReturn                           // the value the call returns
+)
+
+// Position is a part of a call: an argument, all of them, the receiver or
+// the return value.
+type Position struct {
+	Kind  PositionKind
+	Index int // PosArg: zero-based
+}
+
+// Source says where untrusted data enters: reading a variable, or the
+// return value of a call.
+type Source struct {
+	ID string
+
+	// Variables are variable names without "$", such as "_GET". Reading
+	// the variable or any element of it yields tainted data.
+	Variables []string
+
+	// Matcher, when its Kind is set, makes the return value of the matched
+	// call tainted.
+	Matcher Matcher
+
+	Kinds Kinds // the kinds the data is tainted for
+}
+
+// Sink says that an argument of a call must not receive data tainted for
+// one kind.
+type Sink struct {
+	ID      string
+	Matcher Matcher
+	Arg     Position // PosArg or PosAllArgs
+	Param   string   // parameter name, so a named argument is recognized; may be empty
+	Kind    Kinds    // exactly one bit
+}
+
+// Flow says how taint moves through a call: from one position to another,
+// losing the kinds in Removes on the way. A sanitizer is a flow that removes
+// kinds; a propagator is a flow that removes none.
+type Flow struct {
+	ID      string
+	Matcher Matcher
+	From    Position // PosArg, PosAllArgs or PosReceiver
+	To      Position // PosReturn or PosReceiver
+	Removes Kinds
+}
+
+// Model is everything the engine knows about the APIs of a language and its
+// frameworks, plus the rules that turn a tainted sink into a finding.
+type Model struct {
+	// KindNames[i] is the name of the kind with bit 1<<i.
+	KindNames []string
+
+	// Rules are the finding rules. RuleOfKind[i] is the index in Rules of
+	// the rule for kind bit 1<<i, or -1.
+	Rules      []domain.Rule
+	RuleOfKind []int
+
+	Sources []Source
+	Sinks   []Sink
+	Flows   []Flow
+}
+
+// Kind returns the bit of a kind name, and whether the model declares it.
+func (m *Model) Kind(name string) (Kinds, bool) {
+	for i, n := range m.KindNames {
+		if n == name {
+			return 1 << i, true
+		}
+	}
+	return 0, false
+}
+
+// AllKinds returns the set of every declared kind.
+func (m *Model) AllKinds() Kinds {
+	if len(m.KindNames) >= MaxKinds {
+		return ^Kinds(0)
+	}
+	return Kinds(1)<<len(m.KindNames) - 1
+}
+
+// KindList returns the names of the kinds in a set, in declaration order.
+func (m *Model) KindList(k Kinds) string {
+	var names []string
+	for i, n := range m.KindNames {
+		if k&(1<<i) != 0 {
+			names = append(names, n)
+		}
+	}
+	return strings.Join(names, ", ")
+}
+
+// Validate checks the internal consistency of a model. Loaders call it
+// after building one; the engine relies on what it guarantees.
+func (m *Model) Validate() error {
+	if len(m.KindNames) == 0 || len(m.KindNames) > MaxKinds {
+		return fmt.Errorf("a model declares between 1 and %d kinds, got %d", MaxKinds, len(m.KindNames))
+	}
+	if len(m.RuleOfKind) != len(m.KindNames) {
+		return fmt.Errorf("RuleOfKind has %d entries for %d kinds", len(m.RuleOfKind), len(m.KindNames))
+	}
+	for i, r := range m.RuleOfKind {
+		if r < -1 || r >= len(m.Rules) {
+			return fmt.Errorf("kind %q refers to rule %d, which does not exist", m.KindNames[i], r)
+		}
+	}
+	all := m.AllKinds()
+	one := func(k Kinds) bool { return k != 0 && k&(k-1) == 0 && all.Has(k) }
+	matcher := func(id string, mt Matcher, required bool) error {
+		switch mt.Kind {
+		case 0:
+			if required {
+				return fmt.Errorf("%s: no matcher", id)
+			}
+			return nil
+		case MatchFunction, MatchConstruct:
+			if mt.Name == "" || mt.Class != "" {
+				return fmt.Errorf("%s: a function or construct matcher has a name and no class", id)
+			}
+		case MatchMethod:
+			if mt.Name == "" || mt.Class == "" {
+				return fmt.Errorf("%s: a method matcher needs a class and a name", id)
+			}
+		default:
+			return fmt.Errorf("%s: unknown matcher kind %d", id, mt.Kind)
+		}
+		if mt.Name != strings.ToLower(mt.Name) || mt.Class != strings.ToLower(mt.Class) || strings.HasPrefix(mt.Class, `\`) {
+			return fmt.Errorf("%s: matcher names must be lower case without a leading backslash", id)
+		}
+		return nil
+	}
+	for _, s := range m.Sources {
+		if err := matcher(s.ID, s.Matcher, false); err != nil {
+			return err
+		}
+		if (len(s.Variables) == 0) == (s.Matcher.Kind == 0) {
+			return fmt.Errorf("%s: a source names variables or a call, not both and not neither", s.ID)
+		}
+		if s.Kinds == 0 || !all.Has(s.Kinds) {
+			return fmt.Errorf("%s: a source taints for at least one declared kind", s.ID)
+		}
+	}
+	for _, s := range m.Sinks {
+		if err := matcher(s.ID, s.Matcher, true); err != nil {
+			return err
+		}
+		if !one(s.Kind) {
+			return fmt.Errorf("%s: a sink has exactly one declared kind", s.ID)
+		}
+		if s.Arg.Kind != PosArg && s.Arg.Kind != PosAllArgs || s.Arg.Index < 0 {
+			return fmt.Errorf("%s: a sink is an argument position", s.ID)
+		}
+	}
+	for _, f := range m.Flows {
+		if err := matcher(f.ID, f.Matcher, true); err != nil {
+			return err
+		}
+		if f.From.Kind != PosArg && f.From.Kind != PosAllArgs && f.From.Kind != PosReceiver || f.From.Index < 0 {
+			return fmt.Errorf("%s: a flow starts at an argument, all arguments or the receiver", f.ID)
+		}
+		if f.To.Kind != PosReturn && f.To.Kind != PosReceiver {
+			return fmt.Errorf("%s: a flow ends at the return value or the receiver", f.ID)
+		}
+		if !all.Has(f.Removes) {
+			return fmt.Errorf("%s: a flow removes only declared kinds", f.ID)
+		}
+	}
+	return nil
+}

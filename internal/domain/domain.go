@@ -21,6 +21,7 @@ const (
 // Rule describes one kind of finding.
 type Rule struct {
 	ID               string // stable identifier, e.g. "php/reflected-xss"
+	Kind             string // the taint kind this rule reports, e.g. "html"
 	Name             string // short human name
 	ShortDescription string
 	FullDescription  string
@@ -46,10 +47,21 @@ type Location struct {
 	End   Position
 }
 
+// TraceStep is one step of the path the data took from where it entered the
+// program to where it became a problem.
+type TraceStep struct {
+	Location Location
+	Message  string
+}
+
 // Finding is one reported problem.
 type Finding struct {
 	RuleID   string
 	Message  string
 	Location Location
 	Snippet  string // the source line where the finding starts, trimmed
+
+	// Trace is the path of the data, from the source to the sink. It is
+	// empty for findings that are not about a flow.
+	Trace []TraceStep
 }

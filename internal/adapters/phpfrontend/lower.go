@@ -376,6 +376,23 @@ func (l *lowerer) qualify(raw string) string {
 	return joinNamespace(l.namespace, raw)
 }
 
+// scalarTypes are the type names that do not name a class.
+var scalarTypes = map[string]bool{
+	"array": true, "bool": true, "callable": true, "false": true, "float": true, "int": true, "iterable": true,
+	"mixed": true, "never": true, "null": true, "object": true, "string": true, "true": true, "void": true,
+}
+
+// typeClass returns the class a declared type names, resolved, or "" when
+// the type is a scalar, a union or an intersection.
+func (l *lowerer) typeClass(written string) string {
+	name := strings.TrimPrefix(strings.TrimSpace(written), "?")
+	if name == "" || strings.ContainsAny(name, "|&() \t") || scalarTypes[strings.ToLower(name)] {
+		return ""
+	}
+	resolved, _ := l.className(name)
+	return resolved
+}
+
 // className resolves the name of a class written in the source. relative is
 // "self", "parent" or "static" when the source used one of those words.
 func (l *lowerer) className(raw string) (resolved, relative string) {
@@ -479,6 +496,7 @@ func (l *lowerer) params(list *ts.Node) []ir.Param {
 		}
 		if t := l.child(&p, "type"); t != nil {
 			param.Type = l.text(t)
+			param.Class = l.typeClass(param.Type)
 		}
 		name := l.child(&p, "name")
 		if name != nil && l.kind(name) == "by_ref" {

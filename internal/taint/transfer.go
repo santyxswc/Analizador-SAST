@@ -1,0 +1,1076 @@
+/*
+ * @file transfer.go
+ * @brief Analysis of one function: the transfer function of every instruction, the handling of calls through
+ * summaries and model entries, sink checks, and the construction of the function's own summary.
+ * @author Santiago Caicedo
+ */
+
+package taint
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/santyxswc/sink-php/internal/dataflow"
+	"github.com/santyxswc/sink-php/internal/domain"
+	"github.com/santyxswc/sink-php/internal/ir"
+)
+
+// wildKey is the state entry for data spread into variables whose names
+// are not known: extract() and variable variables. Every variable read
+// includes it.
+const wildKey = "*"
+
+// maxCandidates bounds how many methods of the same name a call on an
+// object of unknown type is resolved to. Past it the call is treated as a
+// call to unknown code.
+const maxCandidates = 3
+
+// analysis is the taint analysis of one function. It implements
+// dataflow.Analysis over states.
+type analysis struct {
+	eng  *Engine
+	u    *unit
+	fn   *ir.Function
+	path string
+	all  Kinds
+
+	varTypes  map[string]string // class of the variables that only ever hold one class
+	tempTypes map[int]string    // class of the temporaries assigned by "new"
+	tempKeys  []string
+	mergeKeys []string
+
+	// report is set for the pass that runs after the fixpoint: only then
+	// are sinks checked and the summary built.
+	report   bool
+	sum      *summary
+	found    []finding
+	closures map[int]state // by index in file.Functions
+}
+
+// newAnalysis prepares the analysis of a unit.
+func newAnalysis(eng *Engine, u *unit) *analysis {
+	a := &analysis{
+		eng: eng, u: u, fn: u.fn, path: u.file.Path, all: eng.model.AllKinds(),
+		tempKeys:  make([]string, u.fn.NumTemps),
+		mergeKeys: make([]string, u.fn.NumMerge),
+		closures:  map[int]state{},
+		sum: &summary{
+			paramToReturn: make([]Kinds, len(u.fn.Params)),
+			paramToThis:   make([]Kinds, len(u.fn.Params)),
+			paramSinks:    make([][]sinkReach, len(u.fn.Params)),
+		},
+	}
+	a.inferTypes()
+	return a
+}
+
+// run solves the dataflow problem, then walks the function once more with
+// the final states to report sinks and build the summary.
+func (a *analysis) run() {
+	in, reached, err := dataflow.Solve[state](a.fn, a)
+	if err != nil {
+		a.eng.stats.NotSolved++
+	}
+	a.report = true
+	for i, blk := range a.fn.Blocks {
+		if !reached[i] {
+			continue
+		}
+		e := &env{m: in[i]}
+		for j := range blk.Instrs {
+			a.instr(e, &blk.Instrs[j])
+		}
+		a.terminator(e, &blk.Term)
+	}
+	sortSinks := func(list []sinkReach) []sinkReach {
+		sort.SliceStable(list, func(i, j int) bool {
+			x, y := list[i], list[j]
+			if x.loc.Path != y.loc.Path {
+				return x.loc.Path < y.loc.Path
+			}
+			if x.loc.Start != y.loc.Start {
+				if x.loc.Start.Line != y.loc.Start.Line {
+					return x.loc.Start.Line < y.loc.Start.Line
+				}
+				return x.loc.Start.Column < y.loc.Start.Column
+			}
+			return x.kind < y.kind
+		})
+		if len(list) > maxSinksPerInput {
+			list = list[:maxSinksPerInput]
+		}
+		return list
+	}
+	a.sum.thisSinks = sortSinks(a.sum.thisSinks)
+	for i := range a.sum.paramSinks {
+		a.sum.paramSinks[i] = sortSinks(a.sum.paramSinks[i])
+	}
+}
+
+// Entry returns the state on entry: parameters and $this carry labels, so
+// the analysis learns what the function does with whatever it is given; a
+// closure starts from what it captures.
+func (a *analysis) Entry() state {
+	st := state{}
+	switch a.fn.Kind {
+	case ir.FuncClosure, ir.FuncArrow:
+		for k, c := range a.u.captured {
+			st[k] = c
+		}
+	case ir.FuncNamed, ir.FuncMethod:
+		for i, p := range a.fn.Params {
+			st["$"+p.Name] = cell{whole: fact{{label: labelParam + i, kinds: a.all}}}
+		}
+		if a.hasThis() {
+			st["$this"] = cell{whole: fact{{label: labelThis, kinds: a.all}}}
+		}
+	}
+	return st
+}
+
+// Join merges two states.
+func (a *analysis) Join(current, incoming state) (state, bool) { return joinStates(current, incoming) }
+
+// Transfer returns the state after a block.
+func (a *analysis) Transfer(block *ir.Block, in state) state {
+	e := &env{m: in}
+	for i := range block.Instrs {
+		a.instr(e, &block.Instrs[i])
+	}
+	return e.m
+}
+
+// hasThis reports whether the function runs on an object.
+func (a *analysis) hasThis() bool {
+	return a.fn.Kind == ir.FuncMethod && !a.fn.Static && a.fn.Class != ""
+}
+
+// inferTypes finds the variables whose class is certain without following
+// the flow: $this, parameters declared with a class, and variables that
+// are only ever assigned "new C" for one C.
+func (a *analysis) inferTypes() {
+	a.tempTypes = map[int]string{}
+	a.varTypes = map[string]string{}
+	unsure := map[string]bool{}
+	candidate := func(name, class string) {
+		if old, ok := a.varTypes[name]; class == "" || (ok && old != class) {
+			unsure[name] = true
+		}
+		a.varTypes[name] = class
+	}
+	for _, p := range a.fn.Params {
+		if p.ByRef || p.Variadic {
+			candidate(p.Name, "")
+		} else {
+			candidate(p.Name, normName(p.Class))
+		}
+	}
+	for _, blk := range a.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			if in.Dst == nil || len(in.Dst.Path) > 0 {
+				continue
+			}
+			class := ""
+			switch {
+			case in.Op == ir.OpCall && in.Call.Kind == ir.CallNew:
+				class = normName(in.Call.Class)
+			case in.Op == ir.OpAssign:
+				if p, ok := in.Args[0].(ir.Place); ok && p.IsTemp() {
+					class = a.tempTypes[p.ID]
+				}
+			}
+			switch in.Dst.Root {
+			case ir.RootTemp:
+				if class != "" {
+					a.tempTypes[in.Dst.ID] = class
+				}
+			case ir.RootVar:
+				candidate(in.Dst.Name, class)
+			}
+		}
+	}
+	for name := range unsure {
+		delete(a.varTypes, name)
+	}
+	if a.fn.Class != "" {
+		a.varTypes["this"] = normName(a.fn.Class)
+	}
+}
+
+// typeOf returns the class of a value when it is certain and the program
+// or the model knows the class; otherwise "".
+func (a *analysis) typeOf(v ir.Value) string {
+	p, ok := v.(ir.Place)
+	if !ok || len(p.Path) > 0 {
+		return ""
+	}
+	class := ""
+	switch p.Root {
+	case ir.RootVar:
+		class = a.varTypes[p.Name]
+	case ir.RootTemp:
+		class = a.tempTypes[p.ID]
+	}
+	return a.known(class)
+}
+
+// known returns the class if the program declares it or the model names
+// it, and "" otherwise: a name alone says nothing about what a call does.
+func (a *analysis) known(class string) string {
+	if class != "" && (a.eng.prog.hasClass(class) || a.eng.classes[class]) {
+		return class
+	}
+	return ""
+}
+
+// key returns the state key of the variable a place starts at.
+func (a *analysis) key(p ir.Place) string {
+	switch p.Root {
+	case ir.RootVar:
+		return "$" + p.Name
+	case ir.RootTemp:
+		if p.ID >= len(a.tempKeys) {
+			return "t" + strconv.Itoa(p.ID)
+		}
+		if a.tempKeys[p.ID] == "" {
+			a.tempKeys[p.ID] = "t" + strconv.Itoa(p.ID)
+		}
+		return a.tempKeys[p.ID]
+	case ir.RootMerge:
+		if p.ID >= len(a.mergeKeys) {
+			return "m" + strconv.Itoa(p.ID)
+		}
+		if a.mergeKeys[p.ID] == "" {
+			a.mergeKeys[p.ID] = "m" + strconv.Itoa(p.ID)
+		}
+		return a.mergeKeys[p.ID]
+	default:
+		return "c:" + normName(p.Name)
+	}
+}
+
+// fieldName returns the name of the field an accessor selects when the
+// source fixes it: a property name or a constant array key.
+func fieldName(acc ir.Accessor) (string, bool) {
+	switch acc.Kind {
+	case ir.AccProp:
+		if acc.Name != "" {
+			return "->" + acc.Name, true
+		}
+	case ir.AccStaticProp:
+		if acc.Name != "" {
+			return "::" + acc.Name, true
+		}
+	case ir.AccIndex:
+		if c, ok := acc.Key.(ir.Const); ok && (c.Kind == ir.ConstString || c.Kind == ir.ConstInt) {
+			return "[" + c.Text, true
+		}
+	}
+	return "", false
+}
+
+// source returns the model source a place reads from, if any.
+func (a *analysis) source(p ir.Place) *Source {
+	if p.Root != ir.RootVar {
+		return nil
+	}
+	return a.eng.sourceVars[p.Name]
+}
+
+// cellOf returns the cell of a bare variable, with the taint of unknown
+// variable writes folded in.
+func (a *analysis) cellOf(e *env, p ir.Place) cell {
+	c := e.m[a.key(p)]
+	if p.Root == ir.RootVar {
+		if wild, ok := e.m[wildKey]; ok {
+			c.whole = join(c.whole, wild.whole)
+		}
+	}
+	return c
+}
+
+// read returns the taint of a value: of everything reachable from it.
+func (a *analysis) read(e *env, v ir.Value, span ir.Span) fact {
+	p, ok := v.(ir.Place)
+	if !ok {
+		return nil
+	}
+	if src := a.source(p); src != nil {
+		what := "`" + p.String() + "`"
+		return fact{{label: labelSource, kinds: src.Kinds, why: &Step{
+			Path: a.path, Span: span, Text: "user input enters through " + what, What: what,
+		}}}
+	}
+	c := a.cellOf(e, p)
+	if len(p.Path) == 0 {
+		return c.flat()
+	}
+	if name, ok := fieldName(p.Path[0]); ok {
+		return join(c.whole, c.field(name))
+	}
+	return c.flat()
+}
+
+// readAll returns the joined taint of several values.
+func (a *analysis) readAll(e *env, values []ir.Value, span ir.Span) fact {
+	var out fact
+	for _, v := range values {
+		out = join(out, a.read(e, v, span))
+	}
+	return out
+}
+
+// named reports whether a place is something the programmer wrote, as
+// opposed to a temporary; only those show up in traces.
+func named(p ir.Place) bool { return p.Root == ir.RootVar || p.Root == ir.RootClass }
+
+// write stores a fact in a place. A write to a whole variable or to a field
+// named in the source replaces what was there; a write through a computed
+// key or a deeper path adds to it.
+func (a *analysis) write(e *env, dst ir.Place, f fact, span ir.Span) {
+	if a.source(dst) != nil {
+		return
+	}
+	if named(dst) {
+		f = f.step(a.path, span, "assigned to `"+dst.String()+"`")
+	}
+	key := a.key(dst)
+	if len(dst.Path) == 0 {
+		e.set(key, cell{whole: f})
+		return
+	}
+	c := e.m[key]
+	name, ok := fieldName(dst.Path[0])
+	switch {
+	case ok:
+		c = c.withField(name, f, len(dst.Path) > 1)
+	case len(f) == 0:
+		return
+	default:
+		c.whole = join(c.whole, f)
+	}
+	e.set(key, c)
+}
+
+// weakWrite adds taint to a place without removing any: used for the
+// objects a call may have modified.
+func (a *analysis) weakWrite(e *env, v ir.Value, f fact) {
+	dst, ok := v.(ir.Place)
+	if !ok || len(f) == 0 || a.source(dst) != nil {
+		return
+	}
+	key := a.key(dst)
+	c := e.m[key]
+	if len(dst.Path) > 0 {
+		if name, ok := fieldName(dst.Path[0]); ok {
+			e.set(key, c.withField(name, f, true))
+			return
+		}
+	}
+	c.whole = join(c.whole, f)
+	e.set(key, c)
+}
+
+// setDst stores the result of an instruction, if it has one.
+func (a *analysis) setDst(e *env, in *ir.Instr, f fact) {
+	if in.Dst != nil {
+		a.write(e, *in.Dst, f, in.Span)
+	}
+}
+
+// instr applies one instruction to the state.
+func (a *analysis) instr(e *env, in *ir.Instr) {
+	switch in.Op {
+	case ir.OpAssign, ir.OpAssignRef:
+		a.assign(e, in)
+
+	case ir.OpConcat, ir.OpOpaque:
+		a.setDst(e, in, a.readAll(e, in.Args, in.Span))
+
+	case ir.OpBinary:
+		// Arithmetic, comparison and logic give numbers and booleans.
+		a.setDst(e, in, nil)
+
+	case ir.OpUnary:
+		var f fact
+		if in.Name == "@" {
+			f = a.readAll(e, in.Args, in.Span)
+		}
+		a.setDst(e, in, f)
+
+	case ir.OpCast:
+		var f fact
+		switch in.Name {
+		case "string", "binary", "array", "object":
+			f = a.readAll(e, in.Args, in.Span)
+		}
+		a.setDst(e, in, f)
+
+	case ir.OpArray:
+		a.array(e, in)
+
+	case ir.OpCall:
+		a.call(e, in)
+
+	case ir.OpConstruct:
+		a.construct(e, in)
+
+	case ir.OpInclude:
+		a.checkSinks(in, matchKey{MatchConstruct, in.Name}, nil, a.facts(e, in), "`"+in.Name+"`", 0)
+		a.setDst(e, in, nil)
+
+	case ir.OpGlobal:
+		// What a global holds is not known here.
+		if in.Dst != nil {
+			e.set(a.key(*in.Dst), cell{})
+		}
+
+	case ir.OpStatic:
+		if len(in.Args) > 0 {
+			a.setDst(e, in, a.read(e, in.Args[0], in.Span))
+		}
+
+	case ir.OpClosure:
+		a.closure(e, in)
+		a.setDst(e, in, nil)
+
+	case ir.OpIter:
+		var f fact
+		switch in.Name {
+		case "valid":
+		case "key":
+			f = a.readKeys(e, in.Args[0], in.Span)
+		default:
+			f = a.read(e, in.Args[0], in.Span)
+		}
+		a.setDst(e, in, f)
+
+	case ir.OpYield:
+		if a.report && len(in.Args) > 0 {
+			a.returns(a.read(e, in.Args[0], in.Span))
+		}
+		a.setDst(e, in, nil)
+
+	case ir.OpCatch:
+		a.setDst(e, in, nil)
+
+	case ir.OpVarRead:
+		// The variable is not known: it may be any of them.
+		var f fact
+		keys := make([]string, 0, len(e.m))
+		for k := range e.m {
+			if k == wildKey || strings.HasPrefix(k, "$") {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			f = join(f, e.m[k].flat())
+		}
+		a.setDst(e, in, f)
+
+	case ir.OpVarWrite:
+		if len(in.Args) < 2 {
+			return
+		}
+		f := a.read(e, in.Args[1], in.Span)
+		if len(f) == 0 {
+			return
+		}
+		text := "written to a variable chosen at run time"
+		if in.Name == "extract" {
+			text = "spread into variables by `extract()`"
+		}
+		wild := e.m[wildKey]
+		wild.whole = join(wild.whole, f.step(a.path, in.Span, text))
+		e.set(wildKey, wild)
+	}
+}
+
+// facts reads every operand of an instruction.
+func (a *analysis) facts(e *env, in *ir.Instr) []fact {
+	out := make([]fact, len(in.Args))
+	for i, v := range in.Args {
+		out[i] = a.read(e, v, in.Span)
+	}
+	return out
+}
+
+// readKeys returns the taint of the keys of an array. Keys written by the
+// program are clean; the keys of data that is tainted as a whole, such as
+// $_GET, are not.
+func (a *analysis) readKeys(e *env, v ir.Value, span ir.Span) fact {
+	p, ok := v.(ir.Place)
+	if !ok {
+		return nil
+	}
+	if len(p.Path) > 0 || a.source(p) != nil {
+		return a.read(e, v, span)
+	}
+	return a.cellOf(e, p).whole
+}
+
+// assign handles a copy. Between whole variables the fields are copied one
+// by one; anything else is the taint of the value read.
+func (a *analysis) assign(e *env, in *ir.Instr) {
+	if in.Dst == nil || len(in.Args) == 0 {
+		return
+	}
+	src, ok := in.Args[0].(ir.Place)
+	if !ok || len(src.Path) > 0 || len(in.Dst.Path) > 0 || a.source(src) != nil || a.source(*in.Dst) != nil {
+		a.setDst(e, in, a.read(e, in.Args[0], in.Span))
+		return
+	}
+	c := a.cellOf(e, src)
+	if named(*in.Dst) && !c.empty() {
+		text := "assigned to `" + in.Dst.String() + "`"
+		c = c.mapFacts(func(f fact) fact { return f.step(a.path, in.Span, text) })
+	}
+	e.set(a.key(*in.Dst), c)
+}
+
+// array builds the cell of an array literal: elements with constant keys
+// become fields, the rest taints the array as a whole.
+func (a *analysis) array(e *env, in *ir.Instr) {
+	if in.Dst == nil {
+		return
+	}
+	var c cell
+	next, numbered := 0, true
+	for i, v := range in.Args {
+		f := a.read(e, v, in.Span)
+		var k ir.Value
+		if i < len(in.Keys) {
+			k = in.Keys[i]
+		}
+		switch kc, isConst := k.(ir.Const); {
+		case k == nil && numbered:
+			c = c.withField("["+strconv.Itoa(next), f, true)
+			next++
+		case k == nil || k == ir.SpreadKey:
+			numbered = false
+			c.whole = join(c.whole, f)
+		case isConst && kc.Kind == ir.ConstString:
+			c = c.withField("["+kc.Text, f, true)
+		case isConst && kc.Kind == ir.ConstInt:
+			numbered = false // the next positional element follows this key
+			c = c.withField("["+kc.Text, f, true)
+		default:
+			numbered = false
+			c.whole = join(c.whole, join(f, a.read(e, k, in.Span)))
+		}
+	}
+	if len(in.Dst.Path) == 0 && a.source(*in.Dst) == nil {
+		if named(*in.Dst) && !c.empty() {
+			text := "assigned to `" + in.Dst.String() + "`"
+			c = c.mapFacts(func(f fact) fact { return f.step(a.path, in.Span, text) })
+		}
+		e.set(a.key(*in.Dst), c)
+		return
+	}
+	a.setDst(e, in, c.flat())
+}
+
+// construct handles the language constructs that are not calls.
+func (a *analysis) construct(e *env, in *ir.Instr) {
+	switch in.Name {
+	case "isset", "empty":
+		a.setDst(e, in, nil)
+	case "unset":
+		for _, v := range in.Args {
+			p, ok := v.(ir.Place)
+			if !ok || a.source(p) != nil {
+				continue
+			}
+			switch len(p.Path) {
+			case 0:
+				e.set(a.key(p), cell{})
+			case 1:
+				if name, ok := fieldName(p.Path[0]); ok {
+					e.set(a.key(p), e.m[a.key(p)].withField(name, nil, false))
+				}
+			}
+		}
+	case "clone":
+		a.setDst(e, in, a.readAll(e, in.Args, in.Span))
+	default: // echo, print, exit, eval, shell_exec
+		a.checkSinks(in, matchKey{MatchConstruct, in.Name}, nil, a.facts(e, in), "`"+in.Name+"`", 0)
+		a.setDst(e, in, nil)
+	}
+}
+
+// closure records what a closure captures at the point that creates it.
+// Only real taint is passed on: a closure is analyzed once for all its
+// callers, so what depends on the caller's own inputs is left out.
+func (a *analysis) closure(e *env, in *ir.Instr) {
+	if !a.report || in.Func < 0 || in.Func >= len(a.u.file.Functions) {
+		return
+	}
+	target := a.u.file.Functions[in.Func]
+	real := func(f fact) fact { return f.only(labelSource, a.all) }
+	st := state{}
+	names := make([]string, 0, len(target.Captures)+1)
+	for _, c := range target.Captures {
+		names = append(names, c.Name)
+	}
+	names = append(names, "this")
+	for _, name := range names {
+		if c := a.cellOf(e, ir.Var(name)).mapFacts(real); !c.empty() {
+			st["$"+name] = c
+		}
+	}
+	merged, _ := joinStates(a.closures[in.Func], st)
+	a.closures[in.Func] = merged
+}
+
+// terminator handles the end of a block in the reporting pass: what the
+// function returns and what it leaves in $this go into its summary.
+func (a *analysis) terminator(e *env, t *ir.Terminator) {
+	if t.Kind != ir.TermReturn && t.Kind != ir.TermThrow {
+		return
+	}
+	if t.Kind == ir.TermReturn && t.Value != nil {
+		a.returns(a.read(e, t.Value, t.Span))
+	}
+	if !a.hasThis() {
+		return
+	}
+	for _, it := range a.read(e, ir.Var("this"), t.Span) {
+		switch {
+		case it.label == labelSource:
+			a.sum.thisSource = join(a.sum.thisSource, fact{it})
+		case it.label >= labelParam && it.label-labelParam < len(a.sum.paramToThis):
+			a.sum.paramToThis[it.label-labelParam] |= it.kinds
+		}
+	}
+}
+
+// returns records a returned or yielded value in the summary.
+func (a *analysis) returns(f fact) {
+	for _, it := range f {
+		switch {
+		case it.label == labelSource:
+			a.sum.returnSource = join(a.sum.returnSource, fact{it})
+		case it.label == labelThis:
+			a.sum.thisToReturn |= it.kinds
+		case it.label-labelParam < len(a.sum.paramToReturn):
+			a.sum.paramToReturn[it.label-labelParam] |= it.kinds
+		}
+	}
+}
+
+// loc turns a span of this function's file into a location.
+func (a *analysis) loc(span ir.Span) domain.Location {
+	return domain.Location{Path: a.path, Start: span.Start, End: span.End}
+}
+
+// traceOf turns a provenance chain into trace steps, oldest first.
+func traceOf(s *Step) []domain.TraceStep {
+	var out []domain.TraceStep
+	for ; s != nil; s = s.Prev {
+		out = append(out, domain.TraceStep{
+			Location: domain.Location{Path: s.Path, Start: s.Span.Start, End: s.Span.End},
+			Message:  s.Text,
+		})
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// origin returns what the first step of a chain says the data came from.
+func origin(s *Step) string {
+	for s != nil && s.Prev != nil {
+		s = s.Prev
+	}
+	if s == nil {
+		return ""
+	}
+	return s.What
+}
+
+// argsAt returns the indexes of the arguments that may be bound to one
+// parameter of a modelled function: the one at the position, the one named
+// like the parameter, and any unpacked list that may cover the position.
+func argsAt(in *ir.Instr, index int, name string) []int {
+	var info []ir.ArgInfo
+	if in.Call != nil {
+		info = in.Call.ArgInfo
+	}
+	var out []int
+	position := 0
+	for j := range in.Args {
+		var how ir.ArgInfo
+		if j < len(info) {
+			how = info[j]
+		}
+		switch {
+		case how.Spread:
+			if position <= index {
+				out = append(out, j)
+			}
+		case how.Name != "":
+			if name != "" && strings.EqualFold(how.Name, name) {
+				out = append(out, j)
+			}
+		default:
+			if position == index {
+				out = append(out, j)
+			}
+			position++
+		}
+	}
+	return out
+}
+
+// bind returns the parameters of a function of the program that argument j
+// of a call may be bound to.
+func bind(fn *ir.Function, c *ir.Call, j int) []int {
+	info := func(i int) ir.ArgInfo {
+		if i < len(c.ArgInfo) {
+			return c.ArgInfo[i]
+		}
+		return ir.ArgInfo{}
+	}
+	if name := info(j).Name; name != "" {
+		for i, p := range fn.Params {
+			if p.Name == name {
+				return []int{i}
+			}
+		}
+		return nil
+	}
+	position, spread := 0, info(j).Spread
+	for i := range j {
+		switch how := info(i); {
+		case how.Spread:
+			spread = true
+		case how.Name == "":
+			position++
+		}
+	}
+	if spread {
+		// An unpacked list may fill every parameter from here on.
+		var out []int
+		for i := position; i < len(fn.Params); i++ {
+			out = append(out, i)
+		}
+		return out
+	}
+	switch last := len(fn.Params) - 1; {
+	case position <= last:
+		return []int{position}
+	case last >= 0 && fn.Params[last].Variadic:
+		return []int{last}
+	}
+	return nil
+}
+
+// checkSinks reports the arguments of an instruction that reach a sink of
+// the model. skip holds kinds already reported for this call.
+func (a *analysis) checkSinks(in *ir.Instr, k matchKey, match func(*Matcher) bool, args []fact, desc string, skip Kinds) {
+	if !a.report {
+		return
+	}
+	for _, s := range a.eng.sinks[k] {
+		if s.Kind&skip != 0 || (match != nil && !match(&s.Matcher)) {
+			continue
+		}
+		var indexes []int
+		if s.Arg.Kind == PosAllArgs {
+			for j := range args {
+				indexes = append(indexes, j)
+			}
+		} else {
+			indexes = argsAt(in, s.Arg.Index, s.Param)
+		}
+		for _, j := range indexes {
+			a.hit(in.Span, args[j], s.Kind, desc)
+		}
+	}
+}
+
+// hit records that a value reaches a sink of one kind in this function.
+func (a *analysis) hit(span ir.Span, f fact, kind Kinds, desc string) {
+	if len(f) == 0 {
+		return
+	}
+	loc := a.loc(span)
+	last := domain.TraceStep{Location: loc, Message: "reaches " + desc}
+	for _, label := range f.labels() {
+		if it, ok := f.find(label, kind); ok {
+			a.reach(it, sinkReach{kind: kind, loc: loc, desc: desc, steps: append(traceOf(it.why), last)})
+		}
+	}
+}
+
+// reach records that an item reaches a sink: a finding when the item is
+// real taint, an entry in the summary when it stands for an input of the
+// function.
+func (a *analysis) reach(it item, r sinkReach) {
+	switch {
+	case it.label == labelSource:
+		rule := a.eng.ruleOf(r.kind)
+		if rule < 0 {
+			return
+		}
+		msg := "Untrusted data reaches " + r.desc
+		if from := origin(it.why); from != "" {
+			msg = fmt.Sprintf("Untrusted data from %s reaches %s", from, r.desc)
+		}
+		a.found = append(a.found, finding{rule: rule, loc: r.loc, msg: msg, trace: r.steps})
+	case it.label == labelThis:
+		a.sum.thisSinks = addSink(a.sum.thisSinks, r)
+	case it.label-labelParam < len(a.sum.paramSinks):
+		i := it.label - labelParam
+		a.sum.paramSinks[i] = addSink(a.sum.paramSinks[i], r)
+	}
+}
+
+// addSink adds a sink to a list unless it is already there.
+func addSink(list []sinkReach, r sinkReach) []sinkReach {
+	for _, have := range list {
+		if have.kind == r.kind && have.loc == r.loc {
+			return list
+		}
+	}
+	return append(list, r)
+}
+
+// through applies the sinks of a callee's summary to the value passed for
+// one of its inputs.
+func (a *analysis) through(span ir.Span, f fact, sinks []sinkReach, desc string, reached *Kinds) {
+	if !a.report || len(f) == 0 {
+		return
+	}
+	pass := domain.TraceStep{Location: a.loc(span), Message: "passed to `" + desc + "`"}
+	for _, r := range sinks {
+		for _, label := range f.labels() {
+			it, ok := f.find(label, r.kind)
+			if !ok {
+				continue
+			}
+			*reached |= r.kind
+			steps := append(traceOf(it.why), pass)
+			steps = append(steps, r.steps...)
+			if len(steps) > maxTraceSteps {
+				// Keep both ends: where the data came from and the sink.
+				half := maxTraceSteps / 2
+				steps = append(steps[:half:half], steps[len(steps)-half:]...)
+			}
+			a.reach(it, sinkReach{kind: r.kind, loc: r.loc, desc: r.desc, steps: steps})
+		}
+	}
+}
+
+// keep returns the items of a fact restricted to some kinds.
+func keep(f fact, kinds Kinds) fact {
+	if kinds == 0 {
+		return nil
+	}
+	var out fact
+	for _, it := range f {
+		if it.kinds &= kinds; it.kinds != 0 {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// call handles a call: through the summaries of the functions it may run
+// when the program declares them, through the model otherwise, and as
+// unknown code when neither knows the callee.
+func (a *analysis) call(e *env, in *ir.Instr) {
+	c := in.Call
+	if c.Partial { // f(...) makes a closure and calls nothing
+		a.setDst(e, in, nil)
+		return
+	}
+	args := a.facts(e, in)
+
+	var (
+		recv      fact
+		recvValue ir.Value
+		class     string // of the receiver, when certain
+		k         = matchKey{MatchFunction, normName(c.Name)}
+		desc      = c.Name + "()"
+		targets   []*unit
+	)
+	switch c.Kind {
+	case ir.CallFunction:
+		if c.NSName != "" {
+			targets = a.eng.prog.function(normName(c.NSName), a.u.file)
+		}
+		if len(targets) == 0 {
+			targets = a.eng.prog.function(k.name, a.u.file)
+		}
+	case ir.CallMethod:
+		recvValue = c.Receiver
+		recv = a.read(e, c.Receiver, in.Span)
+		class = a.typeOf(c.Receiver)
+		k = matchKey{MatchMethod, strings.ToLower(c.Name)}
+		desc = "->" + c.Name + "()"
+	case ir.CallStatic:
+		class = a.known(normName(c.Class))
+		k = matchKey{MatchMethod, strings.ToLower(c.Name)}
+		desc = c.Class + "::" + c.Name + "()"
+		if c.Relative != "" && a.hasThis() { // parent::method() runs on $this
+			recvValue = ir.Var("this")
+			recv = a.read(e, recvValue, in.Span)
+		}
+	case ir.CallNew:
+		class = a.known(normName(c.Class))
+		k = matchKey{MatchMethod, "__construct"}
+		desc = "new " + c.Class + "()"
+	}
+
+	// A callee that is itself computed is unknown code.
+	unknown := func() {
+		f := join(a.readAll(e, in.Args, in.Span), recv)
+		a.setDst(e, in, f.step(a.path, in.Span, "returned by `"+desc+"`"))
+	}
+	if c.Kind == ir.CallDynamic || (k.name == "" && c.Kind != ir.CallNew) {
+		desc = "the call"
+		unknown()
+		return
+	}
+
+	if c.Kind != ir.CallFunction {
+		switch {
+		case class != "":
+			targets = a.eng.prog.findMethod(class, k.name)
+		case c.Kind == ir.CallMethod && !strings.HasPrefix(k.name, "__"):
+			// The type of the object is not known. If only a few classes
+			// of the program have a method with this name, it is likely
+			// one of them.
+			if candidates := a.eng.prog.methods[k.name]; len(candidates) <= maxCandidates {
+				targets = candidates
+			}
+		}
+	}
+
+	var result fact
+	var reached Kinds
+	for _, t := range targets {
+		result = join(result, a.apply(e, in, t, args, recv, recvValue, desc, &reached))
+	}
+
+	// The model applies when the program does not declare the callee, and
+	// also when the callee was only guessed from a method name.
+	guessed := len(targets) > 0 && class == "" && c.Kind == ir.CallMethod
+	if len(targets) == 0 || guessed {
+		modelled, matched := a.model(e, in, k, class, args, recv, recvValue, desc, reached)
+		result = join(result, modelled)
+		if !matched && len(targets) == 0 {
+			if c.Kind == ir.CallNew && class != "" && a.eng.prog.hasClass(class) {
+				// A class of the program without a constructor.
+				a.setDst(e, in, nil)
+				return
+			}
+			unknown()
+			return
+		}
+	}
+	a.setDst(e, in, result)
+}
+
+// apply uses the summary of one function of the program for a call to it,
+// and returns the taint of the value of the call.
+func (a *analysis) apply(e *env, in *ir.Instr, t *unit, args []fact, recv fact, recvValue ir.Value, desc string, reached *Kinds) fact {
+	if t.dependents == nil {
+		t.dependents = map[*unit]struct{}{}
+	}
+	t.dependents[a.u] = struct{}{}
+	if a.report {
+		a.eng.stats.SummaryHits++
+	}
+
+	s, c := t.sum, in.Call
+	returned := "returned by `" + desc + "`"
+	stored := "stored in the object by `" + desc + "`"
+
+	out := s.returnSource.step(a.path, in.Span, returned)
+	toThis := s.thisSource.step(a.path, in.Span, stored)
+	if len(recv) > 0 {
+		out = join(out, keep(recv, s.thisToReturn).step(a.path, in.Span, returned))
+		a.through(in.Span, recv, s.thisSinks, desc, reached)
+	}
+	for j, f := range args {
+		if len(f) == 0 {
+			continue
+		}
+		for _, p := range bind(t.fn, c, j) {
+			out = join(out, keep(f, param(s.paramToReturn, p)).step(a.path, in.Span, returned))
+			toThis = join(toThis, keep(f, param(s.paramToThis, p)).step(a.path, in.Span, stored))
+			if p < len(s.paramSinks) {
+				a.through(in.Span, f, s.paramSinks[p], desc, reached)
+			}
+		}
+	}
+	if c.Kind == ir.CallNew {
+		return toThis // the value of "new" is the object the constructor filled
+	}
+	if recvValue != nil {
+		a.weakWrite(e, recvValue, toThis)
+	}
+	return out
+}
+
+// model uses the entries of the model for a call the program does not
+// declare. matched is false when the model says nothing about the callee.
+func (a *analysis) model(e *env, in *ir.Instr, k matchKey, class string, args []fact, recv fact, recvValue ir.Value, desc string, skip Kinds) (out fact, matched bool) {
+	match := func(m *Matcher) bool {
+		if m.Kind != MatchMethod {
+			return true
+		}
+		if class == "" {
+			return m.UnknownReceiver
+		}
+		return a.eng.prog.isSubtype(class, m.Class)
+	}
+	a.checkSinks(in, k, match, args, "`"+desc+"`", skip)
+
+	for _, s := range a.eng.sourceCalls[k] {
+		if !match(&s.Matcher) {
+			continue
+		}
+		matched = true
+		what := "`" + desc + "`"
+		out = join(out, fact{{label: labelSource, kinds: s.Kinds, why: &Step{
+			Path: a.path, Span: in.Span, Text: "user input is returned by " + what, What: what,
+		}}})
+	}
+	for _, fl := range a.eng.flows[k] {
+		if !match(&fl.Matcher) {
+			continue
+		}
+		matched = true
+		var from fact
+		switch fl.From.Kind {
+		case PosAllArgs:
+			for _, f := range args {
+				from = join(from, f)
+			}
+		case PosArg:
+			for _, j := range argsAt(in, fl.From.Index, "") {
+				from = join(from, args[j])
+			}
+		case PosReceiver:
+			from = recv
+		}
+		from = from.without(fl.Removes)
+		if fl.To.Kind == PosReceiver {
+			if recvValue != nil {
+				a.weakWrite(e, recvValue, from.step(a.path, in.Span, "stored in the object by `"+desc+"`"))
+			}
+			continue
+		}
+		out = join(out, from.step(a.path, in.Span, "passes through `"+desc+"`"))
+	}
+	return out, matched
+}

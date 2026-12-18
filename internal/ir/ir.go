@@ -259,6 +259,7 @@ type Param struct {
 	ByRef    bool
 	Variadic bool
 	Type     string // as written; empty when absent
+	Class    string // resolved class name when the type is one class, as in "Foo $x" or "?Foo $x"
 	Promoted bool   // constructor promotion: also assigned to $this->Name on entry
 }
 
