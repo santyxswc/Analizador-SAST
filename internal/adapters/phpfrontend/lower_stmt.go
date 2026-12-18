@@ -595,7 +595,14 @@ func (l *lowerer) finallyBody(body *ts.Node) {
 		l.b.emit(ir.Instr{Op: ir.OpOpaque, Name: "finally", Span: l.span(body)})
 		return
 	}
+	// A label in the body is the label of this copy. Shared, it would
+	// join the ways out of the statement: the code after a return would
+	// be reached from the copy made for an exception. PHP lets no goto
+	// jump into a finally body from outside, so nothing else needs it.
+	outer := l.b.labels
+	l.b.labels = nil
 	l.stmts(l.kids(body))
+	l.b.labels = outer
 }
 
 // tryStmt lowers try/catch/finally. Exceptional control flow is

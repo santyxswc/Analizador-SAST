@@ -106,6 +106,7 @@ func FuzzAnalyze(f *testing.F) {
 		"<?php echo $_GET['\xff\xfe'];",
 		`<?php echo $x ? $_GET['a'] : ($_GET['b'] ?: $_GET['c']);`,
 		"<?php try { foreach ($a as $k => [$x, $y]) { if ($x) continue; return f($y); } } catch (E $e) { } finally { g(); }",
+		"<?php try { return f(); } finally { g(); done: }",
 		"<?php $f = fn($x) => $x . $y; $g = function () use (&$z) { yield $z; }; class C { function m() { return static::$p[1] ?? new self; } }",
 		"<?php switch ($a) { case 1: $b .= \"x{$c['k']}\"; default: goto end; } end: $r = match($a) { 1, 2 => $b, default => throw new E };",
 		"<?php namespace A; use B\\{C, function d}; [$a, [$b]] = $c; $$n = &$o->p; `ls $x`; echo <<<T\n $v {$w->q()}\nT;\n",
