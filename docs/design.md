@@ -426,7 +426,7 @@ Termination needs a join that is monotone over a lattice of finite height. As a 
 
 ### Abstract values
 
-**Kinds.** `Kinds` is a bitset with one bit per taint kind of the model, at most 32. A set of kinds says what a value is still tainted for. Sanitizers remove bits.
+**Kinds.** `Kinds` is a 64-bit set. A model has at most 16 kinds (`MaxKinds`), and each kind has three bits in the set: the kind itself, the kind escaped for a quoted literal, and the kind escaped and placed outside quotes ([Quoting context](#quoting-context)). A set of kinds says what a value is still tainted for. Sanitizers remove the first bit, or, for a sanitizer that escapes for quotes, move it to the second.
 
 **Items and facts.** An `item` is taint from one origin: a label, an origin, a set of kinds and a provenance chain. A `fact` is the taint of one value, a small set of items with at most one item per label and origin. A nil fact is clean. Facts are immutable.
 
@@ -460,7 +460,7 @@ A cell tracks at most 16 fields. A field written past that bound is joined into 
 
 **State.** A `state` maps a variable to its cell. Only tainted variables have an entry. Keys are `$name` for variables, `t<N>` and `m<N>` for temporaries and merge locals, `c:class::name` for static properties, and `*` for the wildcard entry ([Transfer functions](#transfer-functions)). Keys that start with `g:` are not taint: they are validation guards, and a state joins them by a different rule ([Validation guards](#validation-guards)).
 
-**Finite height.** Within one function the keys of a state come from the program text, a cell has at most 16 fields, a fact has at most 8 origins per label, and a kind set has at most 32 bits. Joining only adds to taint, and it only removes from guards, so each part moves one way. The lattice is therefore finite and the solver reaches a fixpoint.
+**Finite height.** Within one function the keys of a state come from the program text, a cell has at most 16 fields, a fact has at most 8 origins per label, and a kind set has at most 64 bits. Joining only adds to taint, and it only removes from guards, so each part moves one way. The lattice is therefore finite and the solver reaches a fixpoint.
 
 ### Transfer functions
 
@@ -469,7 +469,8 @@ A cell tracks at most 16 fields. A field written past that bound is joined into 
 | Instruction | Effect on taint |
 | --- | --- |
 | `assign`, `assign-ref` | Copy. Between two whole variables or temporaries the cell is copied with its fields. Any other form assigns the flat taint of the value read. `assign-ref` is a copy too: the alias is not tracked. |
-| `concat`, `opaque` | The join of the taint of all operands. |
+| `concat` | The join of the taint of all operands. When the model has a sanitizer with `within: quotes`, each operand that is not the first is also read where it stands, outside quotes or between them ([Quoting context](#quoting-context)). |
+| `opaque` | The join of the taint of all operands. |
 | binary | Clean. This covers arithmetic, comparison, bitwise, `<=>` and `instanceof`. It also covers `+` on arrays, which joins their elements in PHP. That is a known miss. |
 | unary | Clean, except the error suppression `@`, which keeps the taint of its operand. |
 | cast | `(string)`, `(binary)`, `(array)` and `(object)` keep the taint. `(int)`, `(float)`, `(bool)` and the others give clean data. |
@@ -605,7 +606,7 @@ The path reaches the sink of `file_get_contents`, and the `echo` of its result i
 
 Constructs are sinks the same way. For `include` the path is the checked argument.
 
-**Flows.** A flow moves taint from a position (an argument, all arguments or the receiver) to the return value, to the receiver or to another argument, removing some kinds on the way. A sanitizer is a flow that removes kinds. A propagator removes none. A flow to the receiver is a weak write: it adds to the receiver and removes nothing from it. A flow to `arg[N]` is for a function that fills an argument passed by reference, such as `preg_match($re, $text, $found)`. The argument at that position, when it is a variable, is written with the taint of the source position, so `$found` holds what the function took from `$text`. The write replaces what the variable held. The step is `written to` the variable `by` the call. The PHP pack uses it for `preg_match`, `preg_match_all`, `parse_str` and `mb_parse_str`. A call whose callee is a function of the program is not affected: it is handled by its summary.
+**Flows.** A flow moves taint from a position (an argument, all arguments or the receiver) to the return value, to the receiver or to another argument, removing some kinds on the way. A sanitizer is a flow that removes kinds. A sanitizer with `within: quotes` removes them only between quotes ([Quoting context](#quoting-context)). A propagator removes none. A flow to the receiver is a weak write: it adds to the receiver and removes nothing from it. A flow to `arg[N]` is for a function that fills an argument passed by reference, such as `preg_match($re, $text, $found)`. The argument at that position, when it is a variable, is written with the taint of the source position, so `$found` holds what the function took from `$text`. The write replaces what the variable held. The step is `written to` the variable `by` the call. The PHP pack uses it for `preg_match`, `preg_match_all`, `parse_str` and `mb_parse_str`. A call whose callee is a function of the program is not affected: it is handled by its summary.
 
 **Unknown code.** A call that no function of the program declares and that no entry of the model sources or flows is unknown code. Its result is the join of the taint of every argument and of the receiver. The step is `returned by`. A call whose callee is computed (`$obj->$m()`, or `$f($x)` where `$f` does not hold exactly one known closure) is unknown code. Arguments and the receiver are not changed by the call. An entry that only names the call as a sink does not stop the default, so `$db->query($x)` gives a tainted result when `$x` is tainted. An entry that is a source or a flow does stop it: the result is only what the entries say. This is why a function that is modelled as returning a number, such as `count`, is listed in the model as a flow that removes every kind.
 
@@ -874,6 +875,83 @@ gk.php:12:5: Untrusted data from `$_GET` reaches `echo` [php/reflected-xss]
       2. gk.php:12  reaches `echo`
 ```
 
+### Quoting context
+
+`mysqli_real_escape_string` makes a value safe inside a quoted SQL literal and nowhere else. `"WHERE id = $id"` is an injection whatever was escaped. A sanitizer in a rule file may say `within: quotes` ([Sanitizers and propagators](rules.md#sanitizers-and-propagators)). What it `removes` is then removed only where the result ends up between quotes in a string that is being built. The code is `internal/taint/quote.go`. The engine does this work only when the model has such a sanitizer.
+
+```php
+<?php
+$id = mysqli_real_escape_string($db, $_GET['id']);
+mysqli_query($db, "SELECT a FROM t WHERE n = '$id'");
+mysqli_query($db, "SELECT a FROM t WHERE id = $id");
+$q = "SELECT a FROM t WHERE n = '";
+$q .= $id;
+$q .= "'";
+mysqli_query($db, $q);
+$n = (int) $id;
+mysqli_query($db, "SELECT a FROM t WHERE id = $n");
+```
+
+```text
+q.php:4:1: Untrusted data from `$_GET["id"]` reaches `mysqli_query()` [php/sql-injection]
+    mysqli_query($db, "SELECT a FROM t WHERE id = $id");
+      1. q.php:2  user input enters through `$_GET["id"]`
+      2. q.php:2  assigned to `$id`
+      3. q.php:4  placed outside quotes, where the escaping does not protect
+      4. q.php:4  reaches `mysqli_query()`
+
+1 finding in 1 file
+```
+
+Line 3 puts the value between quotes. Lines 5 to 8 open the quote in one statement and close it in another, and the value is between them. Line 10 uses a number. Only line 4 is reported.
+
+**Three states.** Each kind has three bits in an item. The first is the kind itself: the data is dangerous wherever it goes. The second says that the data was escaped for a quoted literal and that nothing was seen yet of where it is put. The third says that the escaped data was put outside quotes: at a sink it counts like the first bit. A sink fires on the first or the third bit. A sanitizer with `within: quotes` moves the kind from the first bit to the second.
+
+**Building a string.** A `concat` reads its operands left to right and follows the quote state of the constant text before each one: outside quotes, inside `'...'` or inside `"..."`. A backslash inside a literal skips the next character. Backticks are not followed, because they quote names, and escaping for a literal does not protect a name. A value that stands outside quotes moves from the second bit to the third, and the trace gets the step `placed outside quotes, where the escaping does not protect`. A value that stands between quotes loses the second and the third bit: it is safe. This also applies to a fragment that was built earlier. In `$w = 'id = ' . $id; "... WHERE n = '$w'"` the fragment has the third bit when it is built, and placing it between quotes clears it. The first operand is left as it is: nothing stands before it, so where it ends up is decided by whoever uses the result.
+
+**Quotes opened in another statement.** The quote state a variable ends in is worked out for the whole function, without following the flow (`findEnds`). In the example, `$q` ends inside a literal after line 6 and outside after line 7, and a variable that is given texts that end in different states is unknown. A value placed after an unknown state is left alone: it is neither moved to the third bit nor made safe. A parameter, or a variable of another scope, is taken to be whole: every quote it opens it closes.
+
+**Joins.** Taint is united bit by bit, as for any kind. A value that is escaped on one path and plain on another is plain and escaped, and the sink fires on the plain part.
+
+**Summaries.** A parameter starts with the first two bits of every kind. A summary entry then says what the function does with a value that was not escaped and with one that was: the first bit comes out as it is, the second comes out with nothing new known about it or the function escapes the value itself, and the third means the function places the value outside quotes. A caller maps what it passes through the entry (`carry`). A function that wraps its parameter in quotes has the first bit only, so an escaped value that goes through it is safe for good. A function that builds a condition (`'id = ' . $v`) places the value outside quotes, so its result carries the third bit for an escaped argument and the caller's query is reported. A function that runs the query with `$v` outside quotes has a sink for the third bit, and a caller that passes an escaped value is reported:
+
+```php
+<?php
+function byId($db, $v) {
+    mysqli_query($db, "SELECT a FROM t WHERE id = $v");
+}
+function byName($db, $v) {
+    mysqli_query($db, "SELECT a FROM t WHERE n = '$v'");
+}
+$id = mysqli_real_escape_string($db, $_GET['id']);
+byId($db, $id);
+byName($db, $id);
+```
+
+```text
+h.php:3:5: Untrusted data from `$_GET["id"]` reaches `mysqli_query()` [php/sql-injection]
+    mysqli_query($db, "SELECT a FROM t WHERE id = $v");
+      1. h.php:8  user input enters through `$_GET["id"]`
+      2. h.php:8  assigned to `$id`
+      3. h.php:9  passed to `byId()`
+      4. h.php:3  reaches `mysqli_query()`
+```
+
+The trace of a finding that crosses a call has no step for the placement.
+
+**Guards and casts.** A guard on the true edge and a cast to a number clear all three bits, like any other taint ([Validation guards](#validation-guards)). `(int) $id` on line 9 of the first example is clean.
+
+**Limits.** Each of these was checked by running the scanner. `$id` is a value escaped with `mysqli_real_escape_string`.
+
+* Format strings are not read. `sprintf("... WHERE id = %d", $id)`, `vsprintf`, `str_replace('X', $id, $template)` and `strtr($template, [':i' => $id])` give a result that keeps the escaped state, so the query is not reported. The same call on unescaped input is reported.
+* A query that starts with an escaped value is not reported: `mysqli_query($c, $id . ' AND 1')`, because the first operand is left as it is. It is reported when the fragment is placed in a larger query: `$w = $id . ' AND 1'; mysqli_query($c, "... WHERE $w")`.
+* A query whose quote is opened in one branch and not in the other is left alone: the state is unknown, and `$q .= $id` is neither reported nor made safe.
+* Quotes opened and closed in separate statements are followed for whole variables only. A query kept in a property or an array element, as in `$o->q = "... n = '"; $o->q .= $id;`, is of unknown state: what is appended to it is left as it is, so an escaped value appended outside quotes is not reported.
+* SQL comments are not parsed. A quote inside `-- ...` counts as a quote.
+* `LIKE` wildcards (`%`, `_`) are not escaped by `mysqli_real_escape_string`. A value between quotes in a `LIKE` pattern is safe here.
+* Only single and double quotes count. A backtick-quoted name that holds an escaped value is reported.
+* Across calls and containers the state is followed. An outside-quotes use is reported, and the same use between quotes is not, in each of these: a value escaped in the caller and placed in the callee, a value escaped in the callee and placed in the caller (`$e = esc($c, $x); "... id = $e"`), an array element (`$a = ['k' => $id]; "... id = " . $a['k']`), an object property (`$o->p = $id; "... id = " . $o->p`), a property set by a constructor and read by a method, `implode(',', $ids)` with an escaped element, and a heredoc.
+
 ### Calls and summaries
 
 **Labels.** At the entry of a function or method every parameter gets a `labelParam + i` item with all kinds, and `$this` gets a `labelThis` item. A closure or an arrow function starts from what it captures, and its parameters get labels like those of a function. Top-level code starts from what it captures.
@@ -1074,7 +1152,7 @@ callee.php:4:3: Untrusted data from `$_POST["m"]` reaches `echo` [php/reflected-
 ### What the analysis does not do
 
 * **Path sensitivity is limited to validation checks.** A condition changes the state only when it is one of the shapes that [Validation guards](#validation-guards) lists. Any other test of a value, including a check that the program wraps in its own function, does not change the state.
-* **No quoting context.** A sanitizer removes its kinds wherever the value is used. A value escaped for a quoted SQL string and then used without quotes is considered safe.
+* **Quoting context is read only where a string is built.** `.`, `.=` and interpolation place an escaped value; `sprintf`, `vsprintf`, `str_replace` and `strtr` do not. The other limits are in [Quoting context](#quoting-context).
 * **`+` on arrays is clean.** Binary operators give clean data, although `+` joins arrays.
 * **No aliasing.** `$b =& $a` is a copy at that point. A later write through one name is not seen through the other. Assigning an object copies its cell.
 * **Fields one level deep.** `$a['x']['y']` and `$a['x']['z']` are one field. Fields written inside a method are summarized as the object as a whole.
@@ -1101,7 +1179,7 @@ callee.php:4:3: Untrusted data from `$_POST["m"]` reaches `echo` [php/reflected-
 | Pieces of an include path | 64 | The rest of the path counts as unknown. |
 | Steps in a provenance chain | 40 | The chain stops growing. |
 | Steps in a summary trace | 24 | The middle is dropped. |
-| Taint kinds in a model | 32 | The model is rejected. |
+| Taint kinds in a model | 16 | The model is rejected. |
 | Negations followed in a condition | 4 | The condition is not understood as a check. |
 | Template files per view call | 16 | The first 16 found are used. |
 

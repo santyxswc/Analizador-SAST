@@ -436,7 +436,22 @@ func (b *builder) sanitizer(path string, n *yaml.Node) {
 		b.fail(err)
 		return
 	}
-	b.m.Flows = append(b.m.Flows, taint.Flow{ID: id, Matcher: m, From: from, To: to, Removes: removes})
+	flow := taint.Flow{ID: id, Matcher: m, From: from, To: to, Removes: removes}
+	if r.Within.Kind != 0 {
+		// The function escapes for a quoted literal: what it removes is
+		// removed between quotes only.
+		where, err := name(path, &r.Within, "within")
+		if err != nil {
+			b.fail(err)
+			return
+		}
+		if where != "quotes" {
+			b.fail(nodeError(path, &r.Within, "within is quotes, found %q", where))
+			return
+		}
+		flow.Removes, flow.Quoted = 0, removes
+	}
+	b.m.Flows = append(b.m.Flows, flow)
 }
 
 // guard adds one validation check: a function that returns true only when

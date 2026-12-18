@@ -27,6 +27,10 @@ type unit struct {
 	findings []finding
 	runs     int
 
+	// ends is the quote state the text of each variable ends in, worked
+	// out once, the first time the function builds a string.
+	ends map[string]quoteState
+
 	// dependents are the units that used this unit's summary and must be
 	// analyzed again when it changes.
 	dependents map[*unit]struct{}

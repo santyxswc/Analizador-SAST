@@ -186,6 +186,7 @@ func (f fact) without(kinds Kinds) fact {
 	if kinds == 0 || len(f) == 0 {
 		return f
 	}
+	kinds = planes(kinds) // escaped or not, the kind is gone
 	var out fact
 	for _, it := range f {
 		if it.kinds &^= kinds; it.kinds != 0 {
@@ -197,6 +198,7 @@ func (f fact) without(kinds Kinds) fact {
 
 // only returns the items with a label, restricted to some kinds.
 func (f fact) only(label int, kinds Kinds) fact {
+	kinds = planes(kinds)
 	var out fact
 	for _, it := range f {
 		if it.label == label && it.kinds&kinds != 0 {
