@@ -24,6 +24,12 @@ inputs:
       any, low, medium, high or critical. The default, none, never fails the
       step: code scanning shows the findings.
     default: none
+  suppressions:
+    description: >-
+      Honour sink-php:ignore comments ("true" or "false"). Set it to "false"
+      when the scan is of somebody else's change: the author of the change
+      is the one who writes the comments.
+    default: "true"
 
 outputs:
   sarif:
@@ -58,10 +64,14 @@ runs:
         RULES_DIR: ${{ inputs.rules }}
         SARIF_FILE: ${{ inputs.sarif }}
         FAIL_ON: ${{ inputs.fail-on }}
+        SUPPRESSIONS: ${{ inputs.suppressions }}
       run: |
         args=(scan --format sarif -o "${SARIF_FILE}" --stats --fail-on "${FAIL_ON}")
         if [ -n "${RULES_DIR}" ]; then
           args+=(--rules "${RULES_DIR}")
+        fi
+        if [ "${SUPPRESSIONS}" = "false" ]; then
+          args+=(--no-suppressions)
         fi
         status=0
         "${RUNNER_TEMP}/sink-php" "${args[@]}" -- "${SCAN_PATH}" || status=$?
