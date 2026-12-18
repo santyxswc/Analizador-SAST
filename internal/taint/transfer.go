@@ -65,6 +65,7 @@ func newAnalysis(eng *Engine, u *unit) *analysis {
 		closures:  map[int]state{},
 		entries:   map[*unit]state{},
 		views:     map[int][]*unit{},
+		written:   map[string]bool{},
 		sum: &summary{
 			paramToReturn: make([]Kinds, len(u.fn.Params)),
 			paramToThis:   make([]Kinds, len(u.fn.Params)),

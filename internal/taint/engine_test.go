@@ -277,6 +277,18 @@ func TestIncludesShareVariables(t *testing.T) {
 			"@app/pages/source/high.php\n<?php\n$html = htmlspecialchars($_GET['name']);\n",
 			"@app/pages/other.php\n<?php\n$html = $_GET['other'];\n")
 	})
+	t.Run("a path with a variable in the middle", func(t *testing.T) {
+		program(t, []string{"index.php:3 " + xss},
+			"@index.php\n<?php\ninclude 'pages/' . $page . '.php';\necho $body;\n",
+			"@pages/home.php\n<?php\n$body = $_GET['q'];\n",
+			"@pages/admin/home.php\n<?php\n$body = $_GET['other'];\n",
+			"@other/home.php\n<?php\n$body = $_GET['other'];\n")
+	})
+	t.Run("an include inside a function", func(t *testing.T) {
+		program(t, []string{"a.php:4 " + xss, "tpl.php:2 " + xss},
+			"<?php\nfunction render($title) {\n  include 'tpl.php';\n  echo $x;\n}\nrender($_GET['t']);\n",
+			"@tpl.php\n<?php\necho $_GET['direct'];\n$x = $_POST['x'];\n")
+	})
 	t.Run("a relative path is resolved against the including file", func(t *testing.T) {
 		program(t, []string{"one/index.php:3 " + xss},
 			"@one/index.php\n<?php\nrequire 'lib.php';\necho $v;\n",

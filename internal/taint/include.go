@@ -9,6 +9,7 @@ package taint
 
 import (
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -56,12 +57,12 @@ func pathParts(v ir.Value, defs map[int]*ir.Instr, out []pathPart, budget *int) 
 // statement may load.
 //
 // The path is rarely a plain string: it is built from constants, directory
-// names and variables. What the source fixes is used: when the path ends in
-// constant text, the files whose path ends the same way; when it ends in a
-// variable after a constant directory, the files of that directory. The
-// first handles "__DIR__ . '/lib/db.php'", the second handles
-// "'pages/' . $page . '.php'" well enough to follow the data. An include
-// that fixes nothing is not followed.
+// names and variables. What the source fixes is used as a pattern: constant
+// text must match, and a part known only at run time stands for one path
+// segment. "__DIR__ . '/lib/db.php'" becomes "any directory, then
+// lib/db.php"; "'pages/' . $page . '.php'" becomes "pages/, one name, .php".
+// A pattern that fixes no directory at all is not followed: it would match
+// every file.
 func (a *analysis) includeTargets(in *ir.Instr) []*unit {
 	if cached, ok := a.eng.includes[in]; ok {
 		return cached
@@ -83,67 +84,67 @@ func (a *analysis) includeTargets(in *ir.Instr) []*unit {
 	}
 	budget := maxPathParts
 	parts := pathParts(in.Args[0], a.concats, nil, &budget)
-
-	// The constant text at the end, and whether something unknown follows.
-	end := len(parts)
-	for end > 0 && !parts[end-1].known {
-		end--
-	}
-	start := end
-	for start > 0 && parts[start-1].known {
-		start--
-	}
-	var text strings.Builder
-	for _, p := range parts[start:end] {
-		text.WriteString(p.text)
-	}
-	fixed := text.String()
-	if fixed == "" {
+	if budget < 0 {
 		return nil
 	}
-	whole := start == 0 && end == len(parts) // the path is one literal
-	tail := end == len(parts)                // the path ends in constant text
 
 	prog := a.eng.prog
 	add := func(file *ir.File) {
-		if u := prog.byFile[file][0]; u != nil && u != a.u && len(targets) <= maxIncludeTargets {
+		if u := prog.byFile[file][0]; u != nil && u != a.u {
 			targets = append(targets, u)
 		}
 	}
 
-	if tail {
-		// PHP resolves a relative path against the including file first.
-		if whole || start > 0 {
-			local := path.Join(path.Dir(a.path), fixed)
-			if file := prog.paths[local]; file != nil {
-				add(file)
-				return targets
-			}
-		}
-		suffix := cleanFragment(fixed)
-		if suffix == "" {
-			return nil
-		}
-		for _, p := range prog.sortedPaths {
-			if p == suffix || strings.HasSuffix(p, "/"+suffix) {
-				add(prog.paths[p])
-			}
-		}
-	} else {
-		// "dir/" . $name: the files directly inside the directory.
-		dir := cleanFragment(fixed)
-		if !strings.HasSuffix(dir, "/") {
-			return nil
-		}
-		dir = strings.TrimSuffix(dir, "/")
-		for _, p := range prog.sortedPaths {
-			if d := path.Dir(p); d == dir || strings.HasSuffix(d, "/"+dir) {
-				add(prog.paths[p])
-			}
+	// A path that is one literal is resolved the way PHP does it first:
+	// against the directory of the including file.
+	if len(parts) == 1 && parts[0].known {
+		if file := prog.paths[path.Join(path.Dir(a.path), parts[0].text)]; file != nil {
+			add(file)
+			return targets
 		}
 	}
-	if len(targets) > maxIncludeTargets {
-		targets = nil
+
+	// What comes before the first constant text says where the path
+	// starts, which is not known here.
+	for len(parts) > 0 && !parts[0].known {
+		parts = parts[1:]
+	}
+	var pattern strings.Builder
+	pattern.WriteString(`(^|/)`)
+	fixed := ""
+	for i, p := range parts {
+		switch {
+		case !p.known:
+			if i > 0 && !parts[i-1].known {
+				continue // two unknown parts in a row are one
+			}
+			pattern.WriteString(`[^/]*`)
+		case i == 0:
+			text := cleanFragment(p.text)
+			fixed += text
+			pattern.WriteString(regexp.QuoteMeta(text))
+		default:
+			fixed += p.text
+			pattern.WriteString(regexp.QuoteMeta(p.text))
+		}
+	}
+	pattern.WriteString(`$`)
+	literal := len(parts) == 1
+	if fixed == "" || (!literal && !strings.Contains(fixed, "/")) {
+		return nil
+	}
+	re, err := regexp.Compile(pattern.String())
+	if err != nil {
+		return nil
+	}
+	for _, p := range prog.sortedPaths {
+		if re.MatchString(p) {
+			add(prog.paths[p])
+			if len(targets) > maxIncludeTargets {
+				targets = nil
+				return nil
+			}
+		}
 	}
 	return targets
 }
@@ -278,7 +279,6 @@ func own(st state) state {
 // wrote, itself or through its own includes: the rest is unchanged, and
 // the includer knows it better.
 func (a *analysis) findWrites() {
-	a.written = map[string]bool{}
 	for _, blk := range a.fn.Blocks {
 		for i := range blk.Instrs {
 			switch in := &blk.Instrs[i]; {
