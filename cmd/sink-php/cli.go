@@ -22,6 +22,7 @@ import (
 	"github.com/santyxswc/sink-php/internal/adapters/fs"
 	"github.com/santyxswc/sink-php/internal/adapters/phpfrontend"
 	"github.com/santyxswc/sink-php/internal/adapters/report"
+	"github.com/santyxswc/sink-php/internal/adapters/rules"
 	"github.com/santyxswc/sink-php/internal/app"
 	"github.com/santyxswc/sink-php/internal/ir"
 )
@@ -171,7 +172,11 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: workers}
+			model, err := rules.Default()
+			if err != nil {
+				return fmt.Errorf("load the built-in rules: %w", err)
+			}
+			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: workers, Model: model}
 			result, err := scanner.Scan(cmd.Context(), filepath.Clean(args[0]))
 			if err != nil {
 				return err

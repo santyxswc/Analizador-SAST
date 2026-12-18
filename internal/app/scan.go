@@ -16,10 +16,12 @@ import (
 	"io"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/santyxswc/sink-php/internal/domain"
 	"github.com/santyxswc/sink-php/internal/ir"
+	"github.com/santyxswc/sink-php/internal/taint"
 )
 
 // Sources lists and reads the files of a project.
@@ -34,7 +36,6 @@ type Sources interface {
 // Frontend turns source files into analysis results. A Frontend is safe for
 // concurrent use; the workers it creates are not.
 type Frontend interface {
-	Rules() []domain.Rule
 	NewWorker() (Worker, error)
 }
 
@@ -76,6 +77,7 @@ type Stats struct {
 	Functions             int // functions, methods, closures and top-level scripts lowered
 	FunctionsWithOpaque   int // of those, how many contain a construct the frontend does not model
 	OpaqueInstructions    int
+	Taint                 taint.Stats // work done by the taint analysis
 	Skipped               []Skipped
 }
 
@@ -91,6 +93,11 @@ type Scanner struct {
 	Sources  Sources
 	Frontend Frontend
 	Workers  int // number of files analyzed in parallel; values below 1 mean 1
+
+	// Model says what the sources, sinks and sanitizers are. Without one
+	// the files are parsed and lowered, and only what the frontend itself
+	// reports is returned.
+	Model *taint.Model
 }
 
 // Scan analyzes every PHP file under root. Problems with single files are
@@ -153,7 +160,9 @@ func (s Scanner) Scan(ctx context.Context, root string) (Result, error) {
 							outcomes[i].opaque += fn.Opaque
 						}
 					}
-					res.IR = nil // only the counts are needed so far; keep memory flat
+					if s.Model == nil {
+						res.IR = nil // nothing will analyze it; keep memory flat
+					}
 				}
 				outcomes[i].res = res
 				outcomes[i].bytes = int64(len(src))
@@ -179,8 +188,9 @@ feed:
 		return Result{}, err
 	}
 
-	result := Result{Rules: s.Frontend.Rules()}
+	var result Result
 	result.Stats.Skipped = skipped
+	var program []*ir.File
 	for i, o := range outcomes {
 		if o.skipped != "" {
 			result.Stats.Skipped = append(result.Stats.Skipped, Skipped{Path: filepath.ToSlash(files[i]), Reason: o.skipped})
@@ -198,6 +208,19 @@ feed:
 			result.Stats.FilesWithSyntaxErrors++
 		}
 		result.Findings = append(result.Findings, o.res.Findings...)
+		if o.res.IR != nil {
+			program = append(program, o.res.IR)
+		}
+	}
+
+	if s.Model != nil {
+		// The taint analysis sees the whole program at once: data that
+		// enters in one file may reach a sink in another.
+		result.Rules = s.Model.Rules
+		found, stats := taint.Analyze(s.Model, program)
+		s.addSnippets(found)
+		result.Findings = append(result.Findings, found...)
+		result.Stats.Taint = stats
 	}
 
 	sort.SliceStable(result.Findings, func(i, j int) bool {
@@ -217,4 +240,31 @@ feed:
 		return result.Stats.Skipped[i].Path < result.Stats.Skipped[j].Path
 	})
 	return result, nil
+}
+
+// maxSnippetBytes bounds the source line shown with a finding.
+const maxSnippetBytes = 200
+
+// addSnippets fills in the source line of every finding. Files are read
+// again here, and only the ones with findings: keeping every source in
+// memory during the analysis would cost more than these few reads.
+func (s Scanner) addSnippets(findings []domain.Finding) {
+	var path string
+	var lines []string
+	for i := range findings {
+		f := &findings[i]
+		if f.Location.Path != path {
+			path, lines = f.Location.Path, nil
+			if src, err := s.Sources.Read(filepath.FromSlash(path)); err == nil {
+				lines = strings.Split(string(src), "\n")
+			}
+		}
+		if n := f.Location.Start.Line; n >= 1 && n <= len(lines) {
+			line := strings.TrimSpace(lines[n-1])
+			if len(line) > maxSnippetBytes {
+				line = line[:maxSnippetBytes]
+			}
+			f.Snippet = strings.ToValidUTF8(line, "\uFFFD")
+		}
+	}
 }

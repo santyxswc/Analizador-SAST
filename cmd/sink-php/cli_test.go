@@ -8,21 +8,18 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
-	"sort"
 	"strings"
 	"testing"
 
 	"github.com/santyxswc/sink-php/internal/adapters/fs"
 	"github.com/santyxswc/sink-php/internal/adapters/phpfrontend"
+	"github.com/santyxswc/sink-php/internal/adapters/rules"
 	"github.com/santyxswc/sink-php/internal/app"
 )
 
@@ -33,72 +30,110 @@ const casesDir = "../../testdata/cases"
 //	echo $_GET['q']; // expect: php/reflected-xss
 //
 // "expect-above:" refers to the previous line, for places where a comment
-// cannot share the line. Every finding must be expected and every
-// expectation must be met.
+// cannot share the line. A finding is reported for a whole statement, so an
+// expectation is met by a finding whose lines include the marked one. Every
+// finding must be expected and every expectation must be met.
 var expectation = regexp.MustCompile(`expect(-above)?:\s*([a-z0-9/-]+)`)
 
+// TestGoldenCases scans every entry of the cases directory as a program of
+// its own: a file alone, or a directory whose files belong together.
 func TestGoldenCases(t *testing.T) {
 	frontend, err := phpfrontend.New()
 	if err != nil {
 		t.Fatal(err)
 	}
-	scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: 4}
-	result, err := scanner.Scan(context.Background(), casesDir)
+	model, err := rules.Default()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Stats.Files == 0 {
+	entries, err := os.ReadDir(casesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
 		t.Fatal("no test cases found")
 	}
-	if len(result.Stats.Skipped) != 0 || result.Stats.FilesWithSyntaxErrors != 0 {
-		t.Errorf("test cases must be readable and parse cleanly: %+v", result.Stats)
-	}
-
-	var got []string
-	for _, f := range result.Findings {
-		got = append(got, fmt.Sprintf("%s:%d %s", filepath.Base(f.Location.Path), f.Location.Start.Line, f.RuleID))
-	}
-
-	var want []string
-	files, err := filepath.Glob(filepath.Join(casesDir, "*.php"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range files {
-		f, err := os.Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		scanner := bufio.NewScanner(f)
-		for line := 1; scanner.Scan(); line++ {
-			for _, m := range expectation.FindAllStringSubmatch(scanner.Text(), -1) {
-				target := line
-				if m[1] != "" {
-					target--
-				}
-				want = append(want, fmt.Sprintf("%s:%d %s", filepath.Base(path), target, m[2]))
+	total := 0
+	for _, entry := range entries {
+		t.Run(entry.Name(), func(t *testing.T) {
+			root := filepath.Join(casesDir, entry.Name())
+			scanner := app.Scanner{Sources: fs.Sources{}, Frontend: frontend, Workers: 4, Model: model}
+			result, err := scanner.Scan(context.Background(), root)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		f.Close()
-		if err := scanner.Err(); err != nil {
-			t.Fatal(err)
-		}
-	}
+			if len(result.Stats.Skipped) != 0 || result.Stats.FilesWithSyntaxErrors != 0 || result.Stats.Files == 0 {
+				t.Errorf("test cases must be readable and parse cleanly: %+v", result.Stats)
+			}
+			if result.Stats.Taint.NotSolved != 0 || result.Stats.Taint.NotSettled != 0 {
+				t.Errorf("the analysis did not converge: %+v", result.Stats.Taint)
+			}
+			name := func(path string) string {
+				rel, err := filepath.Rel(casesDir, filepath.FromSlash(path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return filepath.ToSlash(rel)
+			}
 
-	sort.Strings(got)
-	sort.Strings(want)
-	for _, g := range got {
-		if !slices.Contains(want, g) {
-			t.Errorf("unexpected finding: %s", g)
-		}
+			type mark struct {
+				file string
+				line int
+				rule string
+			}
+			for _, f := range result.Findings {
+				if f.Snippet == "" || len(f.Trace) < 2 {
+					t.Errorf("%s:%d: a finding needs a snippet and a trace: %+v", f.Location.Path, f.Location.Start.Line, f)
+				}
+			}
+
+			var want []mark
+			err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+				if err != nil || d.IsDir() || filepath.Ext(path) != ".php" {
+					return err
+				}
+				src, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				for i, text := range strings.Split(string(src), "\n") {
+					for _, m := range expectation.FindAllStringSubmatch(text, -1) {
+						target := i + 1
+						if m[1] != "" {
+							target--
+						}
+						want = append(want, mark{name(path), target, m[2]})
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			met := make([]bool, len(want))
+			for _, f := range result.Findings {
+				expected := false
+				for i, w := range want {
+					if w.file == name(f.Location.Path) && w.rule == f.RuleID &&
+						f.Location.Start.Line <= w.line && w.line <= f.Location.End.Line {
+						met[i], expected = true, true
+					}
+				}
+				if !expected {
+					t.Errorf("unexpected finding: %s:%d %s", name(f.Location.Path), f.Location.Start.Line, f.RuleID)
+				}
+			}
+			for i, w := range want {
+				if !met[i] {
+					t.Errorf("missing finding:    %s:%d %s", w.file, w.line, w.rule)
+				}
+			}
+			total += len(want)
+		})
 	}
-	for _, w := range want {
-		if !slices.Contains(got, w) {
-			t.Errorf("missing finding:    %s", w)
-		}
-	}
-	if len(got) != len(want) {
-		t.Errorf("got %d findings, want %d", len(got), len(want))
+	if total == 0 {
+		t.Error("the test cases expect no finding at all")
 	}
 }
 
