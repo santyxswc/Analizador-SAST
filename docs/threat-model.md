@@ -2,7 +2,7 @@
 
 sink-php is a command line tool that parses PHP and Blade files and reports injection flaws as text or SARIF. It runs on developer machines and in CI, often on a pull request from someone else, with a token or other credentials in the same job. Its input is attacker-controlled by design: every scanned file, every file name, and, with `--rules`, the rule files of the scanned project.
 
-The statements below were checked against the code of version 0.3.0 and, where noted, by running a binary built from it. Numbers are the constants in the code or measurements on one 16-thread Linux machine.
+The statements below were checked against the code of version 0.4.0 and, where noted, by running a binary built from it. Numbers are the constants in the code or measurements on one 16-thread Linux machine.
 
 ## Assets
 
