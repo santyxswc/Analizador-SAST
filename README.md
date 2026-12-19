@@ -53,7 +53,7 @@ The exit status is 0 when nothing is reported, 1 when there are findings and 2 w
 $ ./sink-php scan --format sarif -o results.sarif --stats path/to/project
 ```
 
-`--format sarif` writes SARIF 2.1.0, `-o` writes the report to a file and `--stats` prints parse and analysis statistics to standard error. `--fail-on high` keeps exit status 1 for findings of high or critical severity only; the report still lists every finding. `--no-suppressions` reports the findings that `sink-php:ignore` comments silence, which is useful when you scan somebody else's change. Files ending in `.php`, `.phtml`, `.inc`, `.php3`, `.php4`, `.php5` and `.php7` are scanned. Symbolic links and the `vendor` and `node_modules` directories are not entered. Standard error says how many paths were skipped, and `--stats` lists them. Run `./sink-php scan --help` for the rest.
+`--format sarif` writes SARIF 2.1.0, `-o` writes the report to a file and `--stats` prints parse and analysis statistics to standard error. `--fail-on high` keeps exit status 1 for findings of high or critical severity only; the report still lists every finding. `--no-suppressions` reports the findings that `sink-php:ignore` comments silence, which is useful when you scan somebody else's change. Files ending in `.php`, `.phtml`, `.inc`, `.php3`, `.php4`, `.php5` and `.php7` are scanned. Symbolic links and the `vendor` and `node_modules` directories are not entered. Standard error says how many paths were skipped, `--stats` and the SARIF report list them, and `--strict` makes a scan that skipped any of them exit with status 2. Run `./sink-php scan --help` for the rest.
 
 ## What it finds
 
@@ -150,7 +150,7 @@ jobs:
       - uses: santyxswc/sink-php@<commit-or-tag>
 ```
 
-Inputs: `path` (default `.`), `rules` (project rules directory), `sarif` (report path, default `sink-php.sarif`), `upload` (default `true`), `fail-on` (`any`, `low`, `medium`, `high` or `critical`; the default, `none`, never fails the step) and `suppressions` (`false` reports findings that `sink-php:ignore` comments silence, for scans of pull requests from outside). Outputs: `sarif` and `findings`, the number of findings.
+Inputs: `path` (default `.`), `rules` (project rules directory), `sarif` (report path, default `sink-php.sarif`), `upload` (default `true`), `fail-on` (`any`, `low`, `medium`, `high` or `critical`; the default, `none`, never fails the step) and `suppressions` (`false` reports findings that `sink-php:ignore` comments silence, for scans of pull requests from outside) and `strict` (`true` fails the step when a file was skipped or its analysis was cut short). Outputs: `sarif` and `findings`, the number of findings.
 
 ## Why another analyzer
 

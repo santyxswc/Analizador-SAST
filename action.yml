@@ -30,6 +30,12 @@ inputs:
       when the scan is of somebody else's change: the author of the change
       is the one who writes the comments.
     default: "true"
+  strict:
+    description: >-
+      Fail the step when the scan is incomplete ("true" or "false"): a file
+      was skipped or analyzed only in part, or the analysis of a function
+      was cut short. The report is uploaded all the same.
+    default: "false"
 
 outputs:
   sarif:
@@ -65,6 +71,7 @@ runs:
         SARIF_FILE: ${{ inputs.sarif }}
         FAIL_ON: ${{ inputs.fail-on }}
         SUPPRESSIONS: ${{ inputs.suppressions }}
+        STRICT: ${{ inputs.strict }}
       run: |
         args=(scan --format sarif -o "${SARIF_FILE}" --stats --fail-on "${FAIL_ON}")
         if [ -n "${RULES_DIR}" ]; then
@@ -72,6 +79,9 @@ runs:
         fi
         if [ "${SUPPRESSIONS}" = "false" ]; then
           args+=(--no-suppressions)
+        fi
+        if [ "${STRICT}" = "true" ]; then
+          args+=(--strict)
         fi
         status=0
         "${RUNNER_TEMP}/sink-php" "${args[@]}" -- "${SCAN_PATH}" || status=$?

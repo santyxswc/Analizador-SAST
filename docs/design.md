@@ -1681,7 +1681,7 @@ $ sink-php scan --format sarif x.php | grep -A2 partialFingerprints
 | --- | --- |
 | 0 | The scan finished and no finding reaches the `--fail-on` threshold, after suppression and the baseline. |
 | 1 | The scan finished and a finding reaches the threshold. |
-| 2 | Wrong usage, or the scan could not be completed: an unknown `--format` or `--fail-on`, `--workers` below 1, a rule directory that does not load, a baseline that is missing or is not SARIF, a path that does not exist. |
+| 2 | Wrong usage, or the scan could not be completed: an unknown `--format` or `--fail-on`, `--workers` below 1, a rule directory that does not load, a baseline that is missing or is not SARIF, a path that does not exist. With `--strict`, also a scan that is incomplete: a file was skipped or analyzed only in part, or the analysis of a function was cut short. The report is written all the same. |
 
 `--fail-on any|low|medium|high|critical|none` sets the threshold. The default is `any`: every finding fails the scan. The other values compare the `security-severity` of the rule of a finding with a band: `low` from 0.1, `medium` from 4.0, `high` from 7.0, `critical` from 9.0. A rule without a score counts only for `any`. `none` never fails. Every finding is reported whatever the threshold; only the exit code changes. `php/reflected-xss` has severity 6.1 and `php/sql-injection` 8.8:
 

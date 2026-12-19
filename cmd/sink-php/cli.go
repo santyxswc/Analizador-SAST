@@ -268,6 +268,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 		ruleDirs   []string
 		baseline   string
 		noSuppress bool
+		strict     bool
 		cpuProf    string
 		memProf    string
 		failOn     string
@@ -327,25 +328,31 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err := writeReport(reporter, result, output, stdout); err != nil {
 				return err
 			}
+			// A scan that could not read something must not look like a
+			// scan that found nothing.
+			skipped := 0
+			for _, k := range result.Stats.Skipped {
+				if !k.Excluded {
+					skipped++
+				}
+			}
+			cut := result.Stats.Taint.NotSolved + result.Stats.Taint.NotSettled
 			if stats {
 				if err := report.WriteStats(stderr, result.Stats); err != nil {
 					return err
 				}
 			} else {
-				// A scan that could not read something must not look
-				// like a scan that found nothing.
-				n := 0
-				for _, k := range result.Stats.Skipped {
-					if !k.Excluded {
-						n++
-					}
+				if cut > 0 {
+					fmt.Fprintf(stderr, "sink-php: the analysis of %d functions was cut short; their findings may be incomplete\n", cut)
 				}
-				if t := result.Stats.Taint; t.NotSolved+t.NotSettled > 0 {
-					fmt.Fprintf(stderr, "sink-php: the analysis of %d functions was cut short; their findings may be incomplete\n", t.NotSolved+t.NotSettled)
+				if skipped > 0 {
+					fmt.Fprintf(stderr, "sink-php: %d paths were skipped or analyzed only in part; run with --stats to list them\n", skipped)
 				}
-				if n > 0 {
-					fmt.Fprintf(stderr, "sink-php: %d paths were skipped or analyzed only in part; run with --stats to list them\n", n)
-				}
+			}
+			if strict && skipped+cut > 0 {
+				// The report is written all the same: it says what was found
+				// in the part that was analyzed.
+				return fmt.Errorf("the scan is incomplete: %d paths skipped or analyzed only in part, %d functions cut short (--strict)", skipped, cut)
 			}
 			if fails(result, threshold) {
 				return errFindings
@@ -359,6 +366,7 @@ func newScanCommand(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringArrayVar(&ruleDirs, "rules", nil, "directory with more rule files, added to the built-in ones (repeatable)")
 	cmd.Flags().StringVar(&failOn, "fail-on", "any", "exit with status 1 only for findings of at least this severity: any, low, medium, high, critical or none")
 	cmd.Flags().StringVar(&baseline, "baseline", "", "SARIF report of an earlier scan: findings it already has are not reported")
+	cmd.Flags().BoolVar(&strict, "strict", false, "exit with status 2 when a file was skipped or analyzed only in part, or the analysis of a function was cut short")
 	cmd.Flags().BoolVar(&noSuppress, "no-suppressions", false, "report findings even where a sink-php:ignore comment silences them")
 	cmd.Flags().StringVar(&cpuProf, "cpuprofile", "", "write a CPU profile of the scan to this file")
 	cmd.Flags().StringVar(&memProf, "memprofile", "", "write a heap profile to this file when the scan ends")

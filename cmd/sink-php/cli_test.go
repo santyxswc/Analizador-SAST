@@ -474,6 +474,27 @@ func TestHardening(t *testing.T) {
 				t.Errorf("--stats does not list %q:\n%s", want, stderr.String())
 			}
 		}
+
+		// With --strict an incomplete scan is a failed scan, and the report
+		// is still written.
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(context.Background(), []string{"scan", "--strict", "--format", "sarif", tree}, &stdout, &stderr); code != 2 {
+			t.Errorf("--strict: exit code %d, want 2", code)
+		}
+		if !strings.Contains(stderr.String(), "the scan is incomplete: 1 paths skipped") {
+			t.Errorf("--strict: standard error: %q", stderr.String())
+		}
+		if !strings.Contains(stdout.String(), `"id": "path-skipped"`) {
+			t.Errorf("--strict: the report does not name the skipped path:\n%s", stdout.String())
+		}
+		// The vendor directory alone is a choice, not an omission.
+		if err := os.Remove(filepath.Join(tree, "link.php")); err != nil {
+			t.Fatal(err)
+		}
+		if code := run(context.Background(), []string{"scan", "--strict", tree}, &stdout, &stderr); code != 0 {
+			t.Errorf("--strict with nothing skipped: exit code %d, want 0", code)
+		}
 	})
 
 	t.Run("a function that needs too much room is cut short", func(t *testing.T) {
