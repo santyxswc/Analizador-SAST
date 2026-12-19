@@ -1286,7 +1286,8 @@ show.php:6:9: Untrusted data from `$_POST["name"]` reaches `echo` [php/reflected
   page.php:6:5: Untrusted data from `$_GET["id"]` reaches `echo` [php/reflected-xss]
       echo 'Caught exception: ' . $e->getMessage();
         1. page.php:4  user input enters through `$_GET["id"]`
-        2. page.php:6  reaches `echo`
+        2. page.php:6  quoted in the error message of `->query()` when the query fails
+        3. page.php:6  reaches `echo`
   
   2 findings in 1 file
   ```

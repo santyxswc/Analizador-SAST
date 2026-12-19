@@ -524,7 +524,7 @@ func (a *analysis) thrown(e *env, in *ir.Instr) fact {
 						// it: escaping for a quoted literal does not
 						// make it safe to print.
 						it.kinds = (it.kinds | it.kinds>>escapedShift | it.kinds>>bareShift) & plainKinds
-						out = join(out, fact{it}.step(a.path, call.Span, "quoted in the error message of `"+desc+"` when the query fails"))
+						out = join(out, fact{it}.step(a.path, in.Span, "quoted in the error message of `"+desc+"` when the query fails"))
 					}
 				}
 			}
