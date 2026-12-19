@@ -52,10 +52,12 @@ type analysis struct {
 	report   bool
 	sum      *summary
 	found    []finding
-	closures map[int]state    // what the closures created here capture, by index in file.Functions
-	entries  map[*unit]state  // what the files included here start from
-	exit     state            // top-level code: the variables when it ends
-	kept     map[string]*kept // request data stored in variables that outlive the request
+	closures map[int]state          // what the closures created here capture, by index in file.Functions
+	entries  map[*unit]state        // what the files included here start from
+	exit     state                  // top-level code: the variables when it ends
+	kept     map[string]*kept       // request data stored in variables that outlive the request
+	texts    map[string][]*ir.Instr // what gives each variable a text, for the queries (see store.go)
+	textAt   map[*ir.Instr]textPos  // where each instruction stands
 
 	concats map[int]*ir.Instr // temporaries built by concatenation, for include paths
 	views   map[int][]*unit   // temporaries that hold a rendered template, with the template files
@@ -1188,6 +1190,17 @@ func keep(f fact, kinds Kinds) fact {
 // when the program declares them, through the model otherwise, and as
 // unknown code when neither knows the callee.
 func (a *analysis) call(e *env, in *ir.Instr) {
+	a.invoke(e, in)
+	// The result of a query holds what earlier requests stored in the
+	// columns it reads.
+	if rows := a.database(e, in); len(rows) > 0 && in.Dst != nil {
+		a.weakWrite(e, *in.Dst, rows)
+	}
+}
+
+// invoke is the transfer of a call, without what a query reads back from
+// the database.
+func (a *analysis) invoke(e *env, in *ir.Instr) {
 	c := in.Call
 	if c.Partial { // f(...) makes a closure and calls nothing
 		a.setDst(e, in, nil)

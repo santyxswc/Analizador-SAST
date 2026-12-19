@@ -54,6 +54,9 @@ func Default() (*taint.Model, error) {
 // of the rule files has no key for them.
 func addStores(m *taint.Model) {
 	m.Stores = append(m.Stores, "_SESSION")
+	// A table of the database is a store too: the sinks of the kind
+	// "sql" are the calls that run a query.
+	m.Database, _ = m.Kind("sql")
 }
 
 // Builtin loads everything that ships with the tool, the PHP pack and the

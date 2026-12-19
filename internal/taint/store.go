@@ -1,0 +1,444 @@
+/*
+ * @file store.go
+ * @brief Database tables as a store between requests: request data that one query writes to a column is what
+ * another query reads back from it. The queries are read from the text the program builds them with.
+ * @author Santiago Caicedo
+ */
+
+package taint
+
+import (
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/santyxswc/sink-php/internal/ir"
+)
+
+// tablePrefix starts the names of database tables in the store of the
+// engine, next to the variables that outlive a request. A variable name
+// has no space in it.
+const tablePrefix = "table "
+
+// maxQueryTexts bounds the texts tried for one query: a variable given
+// several texts in a function may hold any of them where it is used.
+const maxQueryTexts = 8
+
+// maxQueryParts bounds how far the text of a query is followed through the
+// concatenations and variables that built it.
+const maxQueryParts = 256
+
+// queryPart is one piece of the text of a query: constant text, or a value
+// only known at run time.
+type queryPart struct {
+	text  string
+	value ir.Value // nil for constant text
+}
+
+// column is one column a query writes, with the values placed in it.
+// An empty name means the column is not known.
+type column struct {
+	name   string
+	values []int // indexes into the values of the query
+}
+
+// query is what the text of a query says it does to the database.
+type query struct {
+	writes  bool
+	tables  []string
+	columns []column // written, or read when the query reads
+	all     bool     // a reading query takes every column
+}
+
+const identifier = "[`\"\\[]?([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?)[`\"\\]]?"
+
+var (
+	insertQuery = regexp.MustCompile(`(?is)^\s*(?:insert|replace)\s+(?:ignore\s+)?into\s+` + identifier + `\s*(?:\(([^()]*)\))?\s*values\s*\((.*)\)`)
+	updateQuery = regexp.MustCompile(`(?is)^\s*update\s+` + identifier + `\s+set\s+(.*)$`)
+	selectQuery = regexp.MustCompile(`(?is)^\s*select\s+(.*?)\sfrom\s(.*)$`)
+	readTable   = regexp.MustCompile(`(?is)(?:^|\sjoin\s)\s*` + identifier)
+	whereClause = regexp.MustCompile(`(?is)\swhere\s`)
+	assignment  = regexp.MustCompile(`(?is)^\s*` + identifier + `\s*=`)
+	lastName    = regexp.MustCompile(`(?is)` + identifier + `\s*$`)
+	valueMark   = regexp.MustCompile("\x01(\\d+)\x02")
+)
+
+// tableName returns the name of a table or a column as the store knows it:
+// lower case, without the schema or the alias before the dot.
+func tableName(s string) string {
+	if i := strings.LastIndexByte(s, '.'); i >= 0 {
+		s = s[i+1:]
+	}
+	return strings.ToLower(s)
+}
+
+// splitList splits the text of a list at the commas that are not inside
+// quotes or parentheses.
+func splitList(s string) []string {
+	var out []string
+	depth, quote, start := 0, byte(0), 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case quote != 0:
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"':
+			quote = c
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+		case c == ',' && depth == 0:
+			out = append(out, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, s[start:])
+}
+
+// marks returns the indexes of the values that stand in a piece of text.
+func marks(s string) []int {
+	var out []int
+	for _, m := range valueMark.FindAllStringSubmatch(s, -1) {
+		if i, err := strconv.Atoi(m[1]); err == nil {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// parseQuery reads the text of a query, with a mark where each run-time
+// value stands. It returns nil for a query it does not understand, or
+// whose table is not written in the text.
+func parseQuery(text string) *query {
+	if m := insertQuery.FindStringSubmatch(text); m != nil {
+		q := &query{writes: true, tables: []string{tableName(m[1])}}
+		names, values := splitList(m[2]), splitList(m[3])
+		if m[2] == "" || len(names) != len(values) {
+			// No column list, or several rows: the values go somewhere
+			// in the table.
+			q.columns = []column{{values: marks(m[3])}}
+			return q
+		}
+		for i, name := range names {
+			if found := marks(values[i]); len(found) > 0 {
+				n := lastName.FindStringSubmatch(name)
+				if n == nil {
+					q.columns = append(q.columns, column{values: found})
+					continue
+				}
+				q.columns = append(q.columns, column{name: tableName(n[1]), values: found})
+			}
+		}
+		return q
+	}
+	if m := updateQuery.FindStringSubmatch(text); m != nil {
+		q := &query{writes: true, tables: []string{tableName(m[1])}}
+		set := m[2]
+		if loc := whereClause.FindStringIndex(set); loc != nil {
+			set = set[:loc[0]] // what selects the rows is not stored
+		}
+		for _, part := range splitList(set) {
+			found := marks(part)
+			if len(found) == 0 {
+				continue
+			}
+			name := ""
+			if n := assignment.FindStringSubmatch(part); n != nil {
+				name = tableName(n[1])
+			}
+			q.columns = append(q.columns, column{name: name, values: found})
+		}
+		return q
+	}
+	if m := selectQuery.FindStringSubmatch(text); m != nil {
+		q := &query{}
+		from := m[2]
+		for _, end := range []string{" where ", " group ", " order ", " limit ", " having "} {
+			if i := strings.Index(strings.ToLower(from), end); i >= 0 {
+				from = from[:i]
+			}
+		}
+		for _, part := range splitList(from) {
+			for _, t := range readTable.FindAllStringSubmatch(part, -1) {
+				q.tables = append(q.tables, tableName(t[1]))
+			}
+		}
+		if len(q.tables) == 0 {
+			return nil
+		}
+		for _, part := range splitList(m[1]) {
+			part = strings.TrimSpace(part)
+			if i := strings.LastIndex(strings.ToLower(part), " as "); i >= 0 {
+				part = part[:i]
+			}
+			n := lastName.FindStringSubmatch(part)
+			if n == nil || strings.ContainsAny(part, "(*\x01") || n[0] != strings.TrimSpace(part) && !strings.HasSuffix(strings.TrimSpace(part), n[0]) {
+				q.all = true
+				continue
+			}
+			// "name alias" names the column first: take the first word.
+			words := strings.Fields(part)
+			q.columns = append(q.columns, column{name: tableName(strings.Trim(words[0], "`\"[]"))})
+		}
+		return q
+	}
+	return nil
+}
+
+// findTexts gathers, for the variables and temporaries of the function,
+// the instructions that give them a text: concatenations, and assignments
+// of a constant or of a temporary. A variable that anything else writes,
+// the result of a call for one, has no entry: its value is whatever that
+// code made of it, and reading through it would skip a sanitizer.
+func (a *analysis) findTexts() map[string][]*ir.Instr {
+	texts := map[string][]*ir.Instr{}
+	other := map[string]bool{}
+	a.textAt = map[*ir.Instr]textPos{}
+	for _, blk := range a.fn.Blocks {
+		for i := range blk.Instrs {
+			in := &blk.Instrs[i]
+			a.textAt[in] = textPos{blk.ID, i}
+			if in.Dst == nil || in.Dst.Root == ir.RootClass {
+				continue
+			}
+			key := a.key(*in.Dst)
+			text := in.Op == ir.OpConcat
+			if in.Op == ir.OpAssign && len(in.Args) == 1 {
+				switch v := in.Args[0].(type) {
+				case ir.Const:
+					text = true
+				case ir.Place:
+					text = v.IsTemp()
+				}
+			}
+			if text && len(in.Dst.Path) == 0 {
+				texts[key] = append(texts[key], in)
+			} else {
+				other[key] = true
+			}
+		}
+	}
+	for key := range other {
+		delete(texts, key)
+	}
+	return texts
+}
+
+// textPos is where an instruction stands: its block and its index there.
+type textPos struct{ block, index int }
+
+// pieces returns the operands that make the text an instruction gives to
+// the variable key, and whether they are appended to the text the variable
+// already holds, as ".=" does. The lowering writes "$q .= x" as a
+// concatenation of $q and x into a temporary that is then assigned to $q.
+func (a *analysis) pieces(def *ir.Instr, key string) (args []ir.Value, extends bool) {
+	concat := def
+	if p, ok := def.Args[0].(ir.Place); ok && def.Op == ir.OpAssign && p.IsTemp() {
+		if inner := a.texts[a.key(p)]; len(inner) == 1 && inner[0].Op == ir.OpConcat {
+			concat = inner[0]
+		}
+	}
+	if p, ok := concat.Args[0].(ir.Place); ok && concat.Op == ir.OpConcat && len(p.Path) == 0 && a.key(p) == key {
+		return concat.Args[1:], true
+	}
+	return def.Args, false
+}
+
+// reaching narrows the texts given to a variable to the ones that hold at
+// one place of the code, when the block of that place settles it: the
+// last text given before it in the block, and what was appended since. A
+// variable such as $query is given one text after another, and each call
+// runs the one just above it. When the block gives the variable no text
+// before that place, any of them may hold.
+func (a *analysis) reaching(defs []*ir.Instr, key string, at textPos) []*ir.Instr {
+	start := -1
+	var local []*ir.Instr
+	for _, def := range defs {
+		if pos := a.textAt[def]; pos.block == at.block && pos.index < at.index {
+			if _, extends := a.pieces(def, key); !extends {
+				start = len(local)
+			}
+			local = append(local, def)
+		}
+	}
+	if start < 0 {
+		return defs
+	}
+	return local[start:]
+}
+
+// queryTexts returns the texts a value may hold at one place of the code,
+// each as a list of pieces. A variable that the function gives several
+// texts may hold any of them; one that it extends with ".=" holds the text
+// so far and then the rest.
+func (a *analysis) queryTexts(v ir.Value, at textPos, budget *int, visiting map[string]bool) [][]queryPart {
+	if *budget--; *budget < 0 {
+		return [][]queryPart{{{value: v}}}
+	}
+	switch v := v.(type) {
+	case ir.Const:
+		return [][]queryPart{{{text: v.Text}}}
+	case ir.Place:
+		if len(v.Path) != 0 || v.Root == ir.RootClass {
+			break
+		}
+		key := a.key(v)
+		defs := a.texts[key]
+		if len(defs) == 0 || visiting[key] {
+			break
+		}
+		defs = a.reaching(defs, key, at)
+		visiting[key] = true
+		defer delete(visiting, key)
+
+		var out, appended [][]queryPart
+		for _, def := range defs {
+			args, extends := a.pieces(def, key)
+			texts := [][]queryPart{nil}
+			for _, arg := range args {
+				var next [][]queryPart
+				for _, tail := range a.queryTexts(arg, a.textAt[def], budget, visiting) {
+					for _, head := range texts {
+						if len(next) < maxQueryTexts {
+							next = append(next, append(append([]queryPart(nil), head...), tail...))
+						}
+					}
+				}
+				texts = next
+			}
+			if extends {
+				appended = append(appended, texts...)
+			} else {
+				out = append(out, texts...)
+			}
+		}
+		// Every text the variable starts with, extended by each of the
+		// pieces appended to it, in the order of the code.
+		for _, tail := range appended {
+			for i := range out {
+				out[i] = append(append([]queryPart(nil), out[i]...), tail...)
+			}
+		}
+		if len(out) > maxQueryTexts {
+			out = out[:maxQueryTexts]
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return [][]queryPart{{{value: v}}}
+}
+
+// stored returns the fact as the database keeps it: the data itself, so
+// escaping for a quoted literal is undone, from the sources of the model
+// only.
+func (a *analysis) storedForm(f fact) fact {
+	var out fact
+	for _, it := range f.sourced(a.all) {
+		it.kinds = (it.kinds | it.kinds>>escapedShift | it.kinds>>bareShift) & plainKinds
+		out = join(out, fact{it})
+	}
+	return out
+}
+
+// database looks at a call that runs a query. Request data the query
+// writes to a table is kept for the queries that read the table, in this
+// request or a later one; for a query that reads, it returns what the
+// columns it takes may hold.
+func (a *analysis) database(e *env, in *ir.Instr) fact {
+	c := in.Call
+	if c == nil || c.Partial || a.eng.model.Database == 0 {
+		return nil
+	}
+	k := matchKey{MatchFunction, normName(c.Name)}
+	if c.Kind != ir.CallFunction {
+		k = matchKey{MatchMethod, strings.ToLower(c.Name)}
+	}
+	var out fact
+	for _, s := range a.eng.sinks[k] {
+		if s.Kind != a.eng.model.Database || s.Arg.Kind != PosArg {
+			continue
+		}
+		for _, j := range argsAt(in, s.Arg.Index, s.Param) {
+			if j < len(in.Args) {
+				out = join(out, a.runQuery(e, in, in.Args[j]))
+			}
+		}
+		break
+	}
+	return out
+}
+
+// runQuery applies one query argument to the store.
+func (a *analysis) runQuery(e *env, in *ir.Instr, arg ir.Value) fact {
+	if a.texts == nil {
+		a.texts = a.findTexts()
+	}
+	at := a.textAt[in]
+	budget := maxQueryParts
+	var out fact
+	for _, parts := range a.queryTexts(arg, at, &budget, map[string]bool{}) {
+		var text strings.Builder
+		var values []ir.Value
+		for _, p := range parts {
+			if p.value == nil {
+				text.WriteString(p.text)
+				continue
+			}
+			text.WriteByte(1)
+			text.WriteString(strconv.Itoa(len(values)))
+			text.WriteByte(2)
+			values = append(values, p.value)
+		}
+		q := parseQuery(text.String())
+		if q == nil {
+			continue
+		}
+		if q.writes {
+			a.keepRows(e, in, q, values)
+			continue
+		}
+		a.eng.storeReaders[a.u] = struct{}{}
+		for _, table := range q.tables {
+			rows := a.eng.stored[tablePrefix+table]
+			var f fact
+			if q.all {
+				f = rows.read("", false)
+			}
+			for _, col := range q.columns {
+				f = join(f, rows.read(col.name, true))
+			}
+			out = join(out, f.step(a.path, in.Span, "read back from the table `"+table+"`, where an earlier request stored it"))
+		}
+	}
+	return out
+}
+
+// keepRows records the request data a query writes to its table.
+func (a *analysis) keepRows(e *env, in *ir.Instr, q *query, values []ir.Value) {
+	if !a.report {
+		return
+	}
+	name := tablePrefix + q.tables[0]
+	for _, col := range q.columns {
+		var f fact
+		for _, i := range col.values {
+			f = join(f, a.read(e, values[i], in.Span))
+		}
+		f = a.storedForm(f).step(a.path, in.Span, "stored in the table `"+q.tables[0]+"`")
+		if len(f) == 0 {
+			continue
+		}
+		if a.kept == nil {
+			a.kept = map[string]*kept{}
+		}
+		if a.kept[name] == nil {
+			a.kept[name] = &kept{}
+		}
+		a.kept[name].add(col.name, f)
+	}
+}
