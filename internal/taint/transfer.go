@@ -52,9 +52,10 @@ type analysis struct {
 	report   bool
 	sum      *summary
 	found    []finding
-	closures map[int]state   // what the closures created here capture, by index in file.Functions
-	entries  map[*unit]state // what the files included here start from
-	exit     state           // top-level code: the variables when it ends
+	closures map[int]state    // what the closures created here capture, by index in file.Functions
+	entries  map[*unit]state  // what the files included here start from
+	exit     state            // top-level code: the variables when it ends
+	kept     map[string]*kept // request data stored in variables that outlive the request
 
 	concats map[int]*ir.Instr // temporaries built by concatenation, for include paths
 	views   map[int][]*unit   // temporaries that hold a rendered template, with the template files
@@ -482,6 +483,17 @@ func (a *analysis) readRaw(e *env, v ir.Value, span ir.Span) fact {
 		}}}
 	}
 	c := a.cellOf(e, p)
+	if p.Root == ir.RootVar && a.eng.stores[p.Name] {
+		// Another request may have filled the store.
+		a.eng.storeReaders[a.u] = struct{}{}
+		name, known := "", false
+		if len(p.Path) > 0 {
+			name, known = fieldName(p.Path[0])
+		}
+		what := "`" + shown(p) + "`"
+		before := a.eng.stored[p.Name].read(name, known)
+		c.whole = join(c.whole, before.step(a.path, span, "read back from "+what+", where an earlier request kept it"))
+	}
 	if kinds := a.objectSource(p); kinds != 0 {
 		what := "`" + shown(p) + "`"
 		c.whole = join(c.whole, fact{{label: labelSource, from: origin{path: a.path, span: span}, kinds: kinds, why: &Step{
@@ -551,6 +563,7 @@ func (a *analysis) write(e *env, dst ir.Place, f fact, span ir.Span) {
 	if named(dst) {
 		f = f.step(a.path, span, "assigned to `"+dst.String()+"`")
 	}
+	a.keep(dst, f)
 	key := a.key(dst)
 	if len(dst.Path) == 0 {
 		e.set(key, cell{whole: f})
@@ -569,6 +582,31 @@ func (a *analysis) write(e *env, dst ir.Place, f fact, span ir.Span) {
 	e.set(key, c)
 }
 
+// keep records the request data written to a variable that outlives the
+// request, for the scripts that read it later. Only data whose source is
+// known here is kept: what a function stores from its parameters is not
+// followed to its callers.
+func (a *analysis) keep(dst ir.Place, f fact) {
+	if !a.report || dst.Root != ir.RootVar || !a.eng.stores[dst.Name] {
+		return
+	}
+	f = f.sourced(a.all)
+	if len(f) == 0 {
+		return
+	}
+	name := ""
+	if len(dst.Path) > 0 {
+		name, _ = fieldName(dst.Path[0])
+	}
+	if a.kept == nil {
+		a.kept = map[string]*kept{}
+	}
+	if a.kept[dst.Name] == nil {
+		a.kept[dst.Name] = &kept{}
+	}
+	a.kept[dst.Name].add(name, f)
+}
+
 // weakWrite adds taint to a place without removing any: used for the
 // objects a call may have modified.
 func (a *analysis) weakWrite(e *env, v ir.Value, f fact) {
@@ -577,6 +615,7 @@ func (a *analysis) weakWrite(e *env, v ir.Value, f fact) {
 		return
 	}
 	a.unguard(e, dst)
+	a.keep(dst, f)
 	key := a.key(dst)
 	c := e.m[key]
 	if len(dst.Path) > 0 {
@@ -835,7 +874,7 @@ func (a *analysis) closure(e *env, in *ir.Instr) {
 		return
 	}
 	target := a.u.file.Functions[in.Func]
-	sourced := func(f fact) fact { return f.only(labelSource, a.all) }
+	sourced := func(f fact) fact { return f.sourced(a.all) }
 	st := state{}
 	names := make([]string, 0, len(target.Captures)+1)
 	for _, c := range target.Captures {

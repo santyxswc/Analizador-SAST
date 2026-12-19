@@ -1060,6 +1060,8 @@ c.php:2:25: Untrusted data from `$_GET["a"]` reaches `echo` [php/reflected-xss]
 
 ### Includes and globals
 
+This section covers the three ways data moves between scripts: an include, a global variable and the session.
+
 An included file runs in the scope of the `include` statement, so the top-level code of the file is analyzed once, as a unit, for everything that includes it.
 
 **Resolution of the path.** The path operand is flattened through the concatenations that built it into pieces that are constant text or unknown. The pieces become a pattern: constant text must match as written, and an unknown piece stands for one path segment (any text without `/`). What comes before the first constant piece says where the path starts, which is not known, so the pattern may match at any directory boundary. Leading `/`, `./` and `../` of the first constant piece are dropped for the same reason.
@@ -1157,10 +1159,47 @@ callee.php:4:3: Untrusted data from `$_POST["m"]` reaches `echo` [php/reflected-
 * **No aliasing.** `$b =& $a` is a copy at that point. A later write through one name is not seen through the other. Assigning an object copies its cell.
 * **Fields one level deep.** `$a['x']['y']` and `$a['x']['z']` are one field. Fields written inside a method are summarized as the object as a whole.
 * **Callbacks.** A closure passed to `array_map` or `usort`, or stored in an array or a property, is not called by the analysis: only a variable that holds one closure is followed. Data a closure captures that depends on the parameters of the creating function is dropped.
+**The session.** `$_SESSION` outlives the request: one script keeps a value in it and another script, run by a later request, reads it. The analysis has a store for it, with one entry for each element and one for the variable as a whole. Request data written to `$_SESSION['k']`, in any function of any file, goes to the entry `k`. A read of `$_SESSION['k']` sees what the code before it wrote in the same function, joined with the entry `k` of the store; a read with a key that is not written in the code sees every entry. The trace goes from the source in the script that kept the value to the sink in the script that read it.
+
+```php
+<?php
+session_start();
+if (isset($_POST['id'])) {
+    $_SESSION['id'] = $_POST['id'];
+    $_SESSION['n'] = (int) $_POST['n'];
+}
+```
+
+```php
+<?php
+session_start();
+$id = $_SESSION['id'];
+$n = $_SESSION['n'];
+$other = $_SESSION['other'];
+mysqli_query($c, "SELECT a FROM t WHERE id = '$id'");
+mysqli_query($c, "SELECT a FROM t WHERE n = '$n'");
+mysqli_query($c, "SELECT a FROM t WHERE o = '$other'");
+```
+
+```text
+use.php:6:1: Untrusted data from `$_POST["id"]` reaches `mysqli_query()` [php/sql-injection]
+    mysqli_query($c, "SELECT a FROM t WHERE id = '$id'");
+      1. set.php:4  user input enters through `$_POST["id"]`
+      2. use.php:3  read back from `$_SESSION["id"]`, where an earlier request kept it
+      3. use.php:6  reaches `mysqli_query()`
+```
+
+The store only grows, and the units that read it are analyzed again when it does. Unlike a variable, it has no bound on the elements it tells apart: an application keeps many values in its session, and one of them must not taint the rest. Its limits:
+
+* Only data whose source is known where it is written is kept. A function that stores one of its parameters, `function remember($v) { $_SESSION['v'] = $v; }`, keeps nothing, whatever its callers pass.
+* The order of requests is not known. A value kept by a script that can only run after the one that reads it is reported all the same, and `unset($_SESSION['k'])` in another script removes nothing.
+* An object kept in the session is one value. If any request data is stored in the object, every read of the object from the session is tainted.
+* The session helpers of a framework, such as `session()` and `$request->session()` in Laravel, are not part of the store.
+
 * **Output through parameters.** A callee does not write back to its arguments. Only the receiver is updated. Taint that a function stores in an object it receives as a parameter, or in a by-reference parameter, is lost to the caller. The exception is a function of the model with a flow to `arg[N]`.
 * **Functions do not write globals.** `global $x; $x = ...` in a function does not reach the store. Static properties are tracked inside one function and through includes, not between functions.
 * **Exceptions carry no taint.** The variable of a `catch` is clean.
-* **No second-order flows.** Data from a database, a session or a file is not a source, unless the model names the call that reads it.
+* **No second-order flows through a database or a file.** Data read from them is not a source, unless the model names the call that reads it. The session is followed ([Includes and globals](#includes-and-globals)).
 * **Dynamic includes with no constant part are not followed**, and neither is a path that ends in constant text that matches no file.
 * **Views are found by constant names only.** `view('pages.' . $page)` hands nothing to any template ([Laravel and Blade](#laravel-and-blade)).
 * **Other dynamic calls are unknown code.** `$obj->$m()`, and `$f($x)` where `$f` may hold several values, give the join of the arguments and do not use summaries or sinks.

@@ -148,6 +148,13 @@ type Engine struct {
 	globals       state
 	globalReaders map[*unit]struct{}
 
+	// stored is the request data kept in the variables that outlive a
+	// request, by variable name, whichever script kept it. A read of such
+	// a variable sees it: which request came before is not known.
+	stores       map[string]bool
+	stored       map[string]*kept
+	storeReaders map[*unit]struct{}
+
 	stats Stats
 }
 
@@ -179,6 +186,10 @@ func Analyze(ctx context.Context, model *Model, files []*ir.File) ([]domain.Find
 		includes:      map[*ir.Instr][]*unit{},
 		patterns:      map[string][]*ir.File{},
 		globalReaders: map[*unit]struct{}{},
+
+		stores:       map[string]bool{},
+		stored:       map[string]*kept{},
+		storeReaders: map[*unit]struct{}{},
 	}
 	key := func(m Matcher) matchKey {
 		if m.Class != "" {
@@ -188,6 +199,9 @@ func Analyze(ctx context.Context, model *Model, files []*ir.File) ([]domain.Find
 	}
 	for _, name := range model.NoReturn {
 		eng.noReturn[name] = true
+	}
+	for _, name := range model.Stores {
+		eng.stores[name] = true
 	}
 	for i := range model.Guards {
 		g := &model.Guards[i]
@@ -277,6 +291,23 @@ func (eng *Engine) run() {
 			}
 		}
 
+		// What this unit keeps for later requests reaches every unit that
+		// reads the store.
+		more := false
+		for _, name := range sortedKeys(a.kept) {
+			if eng.stored[name] == nil {
+				eng.stored[name] = &kept{}
+			}
+			if eng.stored[name].merge(a.kept[name]) {
+				more = true
+			}
+		}
+		if more {
+			for _, reader := range sortedUnits(eng.storeReaders) {
+				push(reader)
+			}
+		}
+
 		changed := !a.sum.equal(u.sum)
 		u.sum = a.sum
 		if u.fn.Kind == ir.FuncMain {
@@ -296,6 +327,68 @@ func (eng *Engine) run() {
 			}
 		}
 	}
+}
+
+// kept is the request data stored in one variable that outlives a
+// request: in the variable as a whole, and in each of its elements. Unlike
+// a cell it has no bound on the elements it tells apart: an application
+// keeps many things in its session, and one of them must not taint the
+// others.
+type kept struct {
+	whole  fact
+	fields map[string]fact
+}
+
+// add joins a fact into an element, or into the whole when name is empty.
+func (k *kept) add(name string, f fact) bool {
+	if name == "" {
+		whole, grew := union(k.whole, f)
+		k.whole = whole
+		return grew
+	}
+	if k.fields == nil {
+		k.fields = map[string]fact{}
+	}
+	merged, grew := union(k.fields[name], f)
+	k.fields[name] = merged
+	return grew
+}
+
+// merge joins another store into this one and reports whether it grew.
+func (k *kept) merge(o *kept) bool {
+	grew := k.add("", o.whole)
+	for _, name := range sortedKeys(o.fields) {
+		if k.add(name, o.fields[name]) {
+			grew = true
+		}
+	}
+	return grew
+}
+
+// read returns what a read of an element may see, or of the whole variable
+// when the element is not known: then it may be any of them.
+func (k *kept) read(name string, known bool) fact {
+	if k == nil {
+		return nil
+	}
+	if known {
+		return join(k.whole, k.fields[name])
+	}
+	out := k.whole
+	for _, n := range sortedKeys(k.fields) {
+		out = join(out, k.fields[n])
+	}
+	return out
+}
+
+// sortedKeys returns the keys of a map in order.
+func sortedKeys[V any](m map[string]V) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // keysOf returns the keys of a map of units as a set.

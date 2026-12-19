@@ -626,3 +626,52 @@ func TestMetamorphic(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionOutlivesTheRequest(t *testing.T) {
+	keep := "<?php\nsession_start();\n$_SESSION['id'] = $_POST['id'];\n$_SESSION['n'] = (int) $_POST['n'];\n"
+	t.Run("another script reads what was kept", func(t *testing.T) {
+		use := "<?php\nsession_start();\n$id = $_SESSION['id'];\nmysqli_query($c, \"SELECT a FROM t WHERE id = '$id'\");\n"
+		program(t, []string{"b.php:4 " + sqli}, keep, use)
+	})
+	t.Run("keys are told apart", func(t *testing.T) {
+		use := "<?php\nmysqli_query($c, \"SELECT a FROM t WHERE n = \" . $_SESSION['n']);\nmysqli_query($c, \"SELECT a FROM t WHERE o = \" . $_SESSION['other']);\n"
+		program(t, nil, keep, use)
+	})
+	t.Run("a key that is not written in the code may be any", func(t *testing.T) {
+		use := "<?php\nfunction pick($k) {\n  echo $_SESSION[$k];\n}\n"
+		program(t, []string{"b.php:3 " + xss}, keep, use)
+	})
+	t.Run("a session that only holds clean values is clean", func(t *testing.T) {
+		set := "<?php\n$_SESSION['user'] = 'admin';\n$_SESSION['token'] = md5(uniqid());\n"
+		use := "<?php\necho $_SESSION['user'], $_SESSION['token'];\n"
+		program(t, nil, set, use)
+	})
+	t.Run("kept inside a function, read inside another", func(t *testing.T) {
+		set := "<?php\nfunction remember() {\n  $_SESSION['q'] = $_GET['q'];\n}\n"
+		use := "<?php\nfunction show() {\n  echo $_SESSION['q'];\n}\n"
+		program(t, []string{"b.php:3 " + xss}, set, use)
+	})
+	t.Run("a check on the value read still counts", func(t *testing.T) {
+		use := "<?php\n$id = $_SESSION['id'];\nif (!is_numeric($id)) {\n  exit;\n}\nmysqli_query($c, \"SELECT a FROM t WHERE id = $id\");\n"
+		program(t, nil, keep, use)
+	})
+	t.Run("the trace says where the data was kept", func(t *testing.T) {
+		use := "<?php\necho $_SESSION['id'];\n"
+		findings := analyze(t, keep, use)
+		if len(findings) != 1 {
+			t.Fatalf("got %d findings, want 1", len(findings))
+		}
+		var got []string
+		for _, s := range findings[0].Trace {
+			got = append(got, fmt.Sprintf("%s:%d: %s", s.Location.Path, s.Location.Start.Line, s.Message))
+		}
+		want := []string{
+			"a.php:3: user input enters through `$_POST[\"id\"]`",
+			"b.php:2: read back from `$_SESSION[\"id\"]`, where an earlier request kept it",
+			"b.php:2: reaches `echo`",
+		}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("trace:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	})
+}

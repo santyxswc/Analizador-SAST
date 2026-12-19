@@ -42,7 +42,18 @@ type packDir struct {
 
 // Default loads the PHP pack that is embedded in the binary.
 func Default() (*taint.Model, error) {
-	return load([]packDir{defaultPack()})
+	m, err := load([]packDir{defaultPack()})
+	if err != nil {
+		return nil, err
+	}
+	addStores(m)
+	return m, nil
+}
+
+// addStores names the variables of PHP that outlive a request. Version 1
+// of the rule files has no key for them.
+func addStores(m *taint.Model) {
+	m.Stores = append(m.Stores, "_SESSION")
 }
 
 // Builtin loads everything that ships with the tool, the PHP pack and the
@@ -60,6 +71,7 @@ func Builtin(extra ...string) (*taint.Model, error) {
 	if err != nil {
 		return nil, err
 	}
+	addStores(m)
 	addLaravel(m)
 	if err := m.Validate(); err != nil {
 		return nil, err

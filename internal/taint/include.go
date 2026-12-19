@@ -211,7 +211,7 @@ func (a *analysis) visible(st state) state {
 		if k != wildKey && !strings.HasPrefix(k, "$") && !strings.HasPrefix(k, "c:") {
 			continue
 		}
-		if c = c.mapFacts(func(f fact) fact { return f.only(labelSource, a.all) }); !c.empty() {
+		if c = c.mapFacts(func(f fact) fact { return f.sourced(a.all) }); !c.empty() {
 			out[k] = c
 		}
 	}

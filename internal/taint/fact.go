@@ -196,12 +196,13 @@ func (f fact) without(kinds Kinds) fact {
 	return out
 }
 
-// only returns the items with a label, restricted to some kinds.
-func (f fact) only(label int, kinds Kinds) fact {
+// sourced returns the items that come from a source of the model, not from
+// an input of the function, restricted to some kinds.
+func (f fact) sourced(kinds Kinds) fact {
 	kinds = planes(kinds)
 	var out fact
 	for _, it := range f {
-		if it.label == label && it.kinds&kinds != 0 {
+		if it.label == labelSource && it.kinds&kinds != 0 {
 			it.kinds &= kinds
 			out = append(out, it)
 		}

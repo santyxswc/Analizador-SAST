@@ -310,7 +310,7 @@ func (a *analysis) Refine(block *ir.Block, succ int, out state) state {
 		// are usually kept in exactly those places.
 		trusted := true
 		for _, v := range r.trusted {
-			if len(a.readRaw(e, v, r.span).only(labelSource, a.all)) > 0 {
+			if len(a.readRaw(e, v, r.span).sourced(a.all)) > 0 {
 				trusted = false
 			}
 		}
