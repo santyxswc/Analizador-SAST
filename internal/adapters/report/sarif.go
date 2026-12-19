@@ -40,10 +40,48 @@ type sarifLog struct {
 }
 
 type sarifRun struct {
-	Tool       sarifTool     `json:"tool"`
-	ColumnKind string        `json:"columnKind"`
-	Results    []sarifResult `json:"results"`
+	Tool        sarifTool         `json:"tool"`
+	Invocations []sarifInvocation `json:"invocations"`
+	ColumnKind  string            `json:"columnKind"`
+	Results     []sarifResult     `json:"results"`
 }
+
+// sarifInvocation describes the run of the tool. Its notifications say
+// what the scan left out, so that a report with no results is not read as
+// "nothing found" when part of the input was never analyzed.
+type sarifInvocation struct {
+	ExecutionSuccessful        bool                `json:"executionSuccessful"`
+	ToolExecutionNotifications []sarifNotification `json:"toolExecutionNotifications,omitempty"`
+}
+
+type sarifNotification struct {
+	Descriptor sarifDescriptor             `json:"descriptor"`
+	Level      string                      `json:"level"`
+	Message    sarifText                   `json:"message"`
+	Locations  []sarifNotificationLocation `json:"locations,omitempty"`
+}
+
+type sarifDescriptor struct {
+	ID string `json:"id"`
+}
+
+type sarifNotificationLocation struct {
+	PhysicalLocation struct {
+		ArtifactLocation sarifArtifactLocation `json:"artifactLocation"`
+	} `json:"physicalLocation"`
+}
+
+// Identifiers of the notifications of a run.
+const (
+	notePathSkipped  = "path-skipped"  // a file that was meant to be analyzed and was not, or only in part
+	notePathExcluded = "path-excluded" // a directory left out on purpose
+	noteCutShort     = "analysis-cut-short"
+	noteTruncated    = "notifications-truncated"
+)
+
+// maxNotifications bounds the notifications of one report. A tree with a
+// hundred thousand unreadable files must not make a report of that size.
+const maxNotifications = 1000
 
 type sarifTool struct {
 	Driver sarifDriver `json:"driver"`
@@ -232,9 +270,46 @@ func (s SARIF) Report(w io.Writer, r app.Result) error {
 		run.Results = append(run.Results, result)
 	}
 
+	run.Invocations = []sarifInvocation{{ExecutionSuccessful: true, ToolExecutionNotifications: notifications(r.Stats)}}
+
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(sarifLog{Schema: sarifSchema, Version: sarifVersion, Runs: []sarifRun{run}})
+}
+
+// notifications lists what the scan left out: the paths it skipped or read
+// only in part, and the functions whose analysis was cut short.
+func notifications(stats app.Stats) []sarifNotification {
+	var out []sarifNotification
+	for i, k := range stats.Skipped {
+		if i == maxNotifications {
+			out = append(out, sarifNotification{
+				Descriptor: sarifDescriptor{ID: noteTruncated},
+				Level:      "warning",
+				Message:    sarifText{Text: fmt.Sprintf("%d more paths were skipped or analyzed only in part", len(stats.Skipped)-i)},
+			})
+			break
+		}
+		n := sarifNotification{
+			Descriptor: sarifDescriptor{ID: notePathSkipped},
+			Level:      "warning",
+			Message:    sarifText{Text: k.Path + ": " + k.Reason},
+			Locations:  make([]sarifNotificationLocation, 1),
+		}
+		if k.Excluded {
+			n.Descriptor.ID, n.Level = notePathExcluded, "note"
+		}
+		n.Locations[0].PhysicalLocation.ArtifactLocation.URI = pathToURI(k.Path)
+		out = append(out, n)
+	}
+	if cut := stats.Taint.NotSolved + stats.Taint.NotSettled; cut > 0 {
+		out = append(out, sarifNotification{
+			Descriptor: sarifDescriptor{ID: noteCutShort},
+			Level:      "warning",
+			Message:    sarifText{Text: fmt.Sprintf("the analysis of %d functions was cut short; their findings may be incomplete", cut)},
+		})
+	}
+	return out
 }
 
 // physicalLocation turns a domain location into a SARIF one.

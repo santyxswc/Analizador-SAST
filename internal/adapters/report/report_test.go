@@ -84,6 +84,65 @@ func TestSARIFEmptyResultHasArrays(t *testing.T) {
 	}
 }
 
+func TestSARIFSaysWhatTheScanLeftOut(t *testing.T) {
+	result := sampleResult()
+	result.Stats.Skipped = []app.Skipped{
+		{Path: "src/big file.php", Reason: "larger than the limit"},
+		{Path: "vendor", Reason: "directory left out of the scan", Excluded: true},
+	}
+	result.Stats.Taint.NotSolved = 2
+	result.Stats.Taint.NotSettled = 1
+	var buf bytes.Buffer
+	if err := (SARIF{}).Report(&buf, result); err != nil {
+		t.Fatal(err)
+	}
+	var log map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &log); err != nil {
+		t.Fatalf("output is not JSON: %v", err)
+	}
+	notes := "runs.0.invocations.0.toolExecutionNotifications."
+	checks := map[string]any{
+		"runs.0.invocations.0.executionSuccessful":                    true,
+		notes + "0.descriptor.id":                                     "path-skipped",
+		notes + "0.level":                                             "warning",
+		notes + "0.message.text":                                      "src/big file.php: larger than the limit",
+		notes + "0.locations.0.physicalLocation.artifactLocation.uri": "src/big%20file.php",
+		notes + "1.descriptor.id":                                     "path-excluded",
+		notes + "1.level":                                             "note",
+		notes + "2.descriptor.id":                                     "analysis-cut-short",
+		notes + "2.message.text":                                      "the analysis of 3 functions was cut short; their findings may be incomplete",
+	}
+	for path, want := range checks {
+		if got := lookup(t, log, path); got != want {
+			t.Errorf("%s = %v, want %v", path, got, want)
+		}
+	}
+
+	t.Run("a clean scan has an invocation and no notification", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := (SARIF{}).Report(&buf, sampleResult()); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(buf.String(), `"executionSuccessful": true`) || strings.Contains(buf.String(), "toolExecutionNotifications") {
+			t.Errorf("unexpected invocation:\n%s", buf.String())
+		}
+	})
+
+	t.Run("the notifications are bounded", func(t *testing.T) {
+		result := sampleResult()
+		for i := 0; i < maxNotifications+25; i++ {
+			result.Stats.Skipped = append(result.Stats.Skipped, app.Skipped{Path: "a.php", Reason: "unreadable"})
+		}
+		got := notifications(result.Stats)
+		if len(got) != maxNotifications+1 {
+			t.Fatalf("got %d notifications, want %d", len(got), maxNotifications+1)
+		}
+		if last := got[len(got)-1]; last.Descriptor.ID != noteTruncated || last.Message.Text != "25 more paths were skipped or analyzed only in part" {
+			t.Errorf("last notification: %+v", last)
+		}
+	})
+}
+
 func TestSARIFUnknownRule(t *testing.T) {
 	r := sampleResult()
 	r.Rules = nil
