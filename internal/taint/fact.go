@@ -159,6 +159,12 @@ next:
 				continue
 			}
 			if out[i].from == in.from {
+				// The provenance kept is the one that accounts for more:
+				// a path through a sanitizer explains the kinds it left,
+				// not the ones a second path brings.
+				if in.kinds != out[i].kinds && in.kinds.Has(out[i].kinds) {
+					out[i].why = in.why
+				}
 				out[i].kinds |= in.kinds
 				continue next
 			}
