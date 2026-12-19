@@ -30,3 +30,4 @@ bac-medium-id-sql-21,89,vulnerabilities/bac/source/medium.php:21-22,,psalm semgr
 bac-medium-id-sql-28,89,vulnerabilities/bac/source/medium.php:28-29,,psalm semgrep,preg_match('/^\d+$/') at line 14 admits digits only.
 instructions-file,22,instructions.php:26,,semgrep,The file name comes from a fixed table; array_key_exists() at line 21 rejects other keys.
 fi-high-fnmatch,22,vulnerabilities/fi/source/high.php:7,,semgrep,fnmatch() matches a pattern and does not open a file. The include at fi/index.php:36 is the real sink.
+sqli-test-xss,79,vulnerabilities/sqli/test.php:12,,sink-php,"Leftover test script: the mssql_* functions it calls were removed in PHP 7.0, so it stops at line 6, and it reads an MSSQL server at a fixed address, not the MySQL users table that change_user_details.php writes."

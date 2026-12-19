@@ -110,7 +110,7 @@ locations, optional shared sinks, the impact, the DVWA module and level it
 belongs to, and where it comes from. Its origin is:
 
 * `evaluation`: the 25 intended weaknesses of DVWA in scope and the other
-  flaws found while triaging the 82 findings of sink-php, both from
+  flaws found while triaging the 94 findings of sink-php, both from
   [docs/evaluation.md](../docs/evaluation.md).
 * `psalm` or `semgrep`: a finding of that tool that matched no entry, was read
   in the DVWA source, and was judged real. All tools are then scored on it.
@@ -150,6 +150,12 @@ Counting:
   counted as an FP. Psalm reports `bac/source/medium.php:73` twice, once from
   `X-Forwarded-For` (real) and once from `user_id` (checked by `preg_match`);
   it gets one TP.
+* A finding located at a shared sink is credited only for the entry its
+  trace goes through. sink-php and Psalm keep one trace per source and sink,
+  so a finding that stands for two pages counts for one: the flow from
+  `change_user_details.php` to the `bac` profile is credited for the low
+  page, and the medium page (`bac/source/medium.php:28-38`), which prints the
+  same columns, is not a separate entry.
 
 ## Threats to validity
 
@@ -171,8 +177,14 @@ Counting:
   two configuration options above. DVWA has no autoloader and builds the path
   of each level's file at run time, which hurts Psalm more than it would on a
   Composer project.
-* Default configurations. No tool was tuned for DVWA, and no rule was written
-  for it.
+* Default configurations for Psalm and Semgrep, and no rule written for DVWA
+  in any tool. But `sink-php` was developed with DVWA in view: the quoting
+  context, the session and table stores and the error messages of failed
+  queries were each added after a version of this evaluation listed the miss
+  they close, the last one after this benchmark showed that Psalm found it.
+  Each is a general model, tested on other code, but the recall of `sink-php`
+  here is that of a tool measured on the target it was improved against. The
+  other two tools had no such chance.
 * Counting by location hides how many findings a user reads. The `Findings`
   column gives the raw number per tool.
 * Times were measured on a shared machine with other work running; they
