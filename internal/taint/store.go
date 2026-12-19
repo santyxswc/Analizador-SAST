@@ -78,22 +78,27 @@ func splitList(s string) []string {
 	var out []string
 	depth, quote, start := 0, byte(0), 0
 	for i := 0; i < len(s); i++ {
-		switch c := s[i]; {
-		case quote != 0:
+		c := s[i]
+		if quote != 0 {
 			if c == '\\' {
 				i++
 			} else if c == quote {
 				quote = 0
 			}
-		case c == '\'' || c == '"':
+			continue
+		}
+		switch c {
+		case '\'', '"':
 			quote = c
-		case c == '(':
+		case '(':
 			depth++
-		case c == ')':
+		case ')':
 			depth--
-		case c == ',' && depth == 0:
-			out = append(out, s[start:i])
-			start = i + 1
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
 		}
 	}
 	return append(out, s[start:])
