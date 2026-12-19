@@ -753,3 +753,32 @@ func TestTraceFollowsThePathThatReachesTheSink(t *testing.T) {
 		}
 	}
 }
+
+func TestFailedQueryQuotesTheRequest(t *testing.T) {
+	try := func(query, handler string) string {
+		return "$id = $_GET['id'];\n$q = \"" + query + "\";\ntry {\n  $r = $db->query($q);\n} catch (Exception $e) {\n  " + handler + "\n}\n"
+	}
+	run(t, []testCase{
+		{"the message printed", try("SELECT a FROM t WHERE id = '\" . addslashes($id) . \"'", "echo $e->getMessage();"), []string{at(7, xss)}},
+		{"the message escaped", try("SELECT a FROM t WHERE id = '\" . addslashes($id) . \"'", "echo htmlspecialchars($e->getMessage());"), nil},
+		{"a query with a number in it", try("SELECT a FROM t WHERE id = \" . (int) $id . \"", "echo $e->getMessage();"), nil},
+		{"a constant query", try("SELECT a FROM t", "echo $e->getMessage();"), nil},
+		{"the exception not printed", try("SELECT a FROM t WHERE id = '\" . addslashes($id) . \"'", "echo 'failed';"), nil},
+	})
+	t.Run("the trace names the query", func(t *testing.T) {
+		findings := analyze(t, "<?php\n"+try("SELECT a FROM t WHERE id = '\" . addslashes($id) . \"'", "echo $e->getMessage();"))
+		var got []string
+		for _, f := range findings {
+			for _, s := range f.Trace {
+				got = append(got, s.Message)
+			}
+		}
+		if want := "quoted in the error message of `->query()` when the query fails"; !strings.Contains(strings.Join(got, "\n"), want) {
+			t.Errorf("trace:\n%s\nwant a step: %s", strings.Join(got, "\n"), want)
+		}
+	})
+	t.Run("another call in the try block", func(t *testing.T) {
+		src := "<?php\ntry {\n  $x = compute($_GET['a']);\n} catch (Exception $e) {\n  echo $e->getMessage();\n}\n"
+		program(t, nil, src)
+	})
+}

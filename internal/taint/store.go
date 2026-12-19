@@ -356,25 +356,9 @@ func (a *analysis) storedForm(f fact) fact {
 // request or a later one; for a query that reads, it returns what the
 // columns it takes may hold.
 func (a *analysis) database(e *env, in *ir.Instr) fact {
-	c := in.Call
-	if c == nil || c.Partial || a.eng.model.Database == 0 {
-		return nil
-	}
-	k := matchKey{MatchFunction, normName(c.Name)}
-	if c.Kind != ir.CallFunction {
-		k = matchKey{MatchMethod, strings.ToLower(c.Name)}
-	}
 	var out fact
-	for _, s := range a.eng.sinks[k] {
-		if s.Kind != a.eng.model.Database || s.Arg.Kind != PosArg {
-			continue
-		}
-		for _, j := range argsAt(in, s.Arg.Index, s.Param) {
-			if j < len(in.Args) {
-				out = join(out, a.runQuery(e, in, in.Args[j]))
-			}
-		}
-		break
+	for _, arg := range a.queryArgs(in) {
+		out = join(out, a.runQuery(e, in, arg))
 	}
 	return out
 }
@@ -447,4 +431,104 @@ func (a *analysis) keepRows(e *env, in *ir.Instr, q *query, values []ir.Value) {
 		}
 		a.kept[name].add(col.name, f)
 	}
+}
+
+// queryArgs returns the arguments of a call that are the text of a query:
+// the call is a sink of the kind of the database.
+func (a *analysis) queryArgs(in *ir.Instr) []ir.Value {
+	c := in.Call
+	if c == nil || c.Partial || a.eng.model.Database == 0 {
+		return nil
+	}
+	k := matchKey{MatchFunction, normName(c.Name)}
+	if c.Kind != ir.CallFunction {
+		k = matchKey{MatchMethod, strings.ToLower(c.Name)}
+	}
+	for _, s := range a.eng.sinks[k] {
+		if s.Kind != a.eng.model.Database || s.Arg.Kind != PosArg {
+			continue
+		}
+		var out []ir.Value
+		for _, j := range argsAt(in, s.Arg.Index, s.Param) {
+			if j < len(in.Args) {
+				out = append(out, in.Args[j])
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// thrown returns what a call to getMessage() on a caught exception may
+// return. A query that fails throws an exception whose message quotes the
+// part of the query the database did not understand, so the message holds
+// whatever the request put in the text: printed, it is the request printed
+// back.
+//
+// Only the message is given this taint, and only where the exception is
+// caught: the exception object itself stays clean, so its code, its class
+// and whatever else is done with it are not suspected.
+func (a *analysis) thrown(e *env, in *ir.Instr) fact {
+	c := in.Call
+	if a.eng.model.Database == 0 || c.Kind != ir.CallMethod || !strings.EqualFold(c.Name, "getMessage") {
+		return nil
+	}
+	recv, ok := c.Receiver.(ir.Place)
+	if !ok || recv.Root != ir.RootVar || len(recv.Path) != 0 {
+		return nil
+	}
+	if a.texts == nil {
+		a.texts = a.findTexts()
+	}
+	if a.throwers == nil {
+		// The queries in the blocks a catch handles, by the variable the
+		// catch assigns.
+		caught := map[int][]string{}
+		for _, blk := range a.fn.Blocks {
+			for i := range blk.Instrs {
+				if in := &blk.Instrs[i]; in.Op == ir.OpCatch && in.Dst != nil {
+					caught[blk.ID] = append(caught[blk.ID], a.key(*in.Dst))
+				}
+			}
+		}
+		a.throwers = map[string][]*ir.Instr{}
+		for _, blk := range a.fn.Blocks {
+			for i := range blk.Instrs {
+				call := &blk.Instrs[i]
+				if call.Op != ir.OpCall || len(blk.Handlers) == 0 || len(a.queryArgs(call)) == 0 {
+					continue
+				}
+				for _, h := range blk.Handlers {
+					for _, key := range caught[h] {
+						a.throwers[key] = append(a.throwers[key], call)
+					}
+				}
+			}
+		}
+	}
+	var out fact
+	budget := maxQueryParts
+	for _, call := range a.throwers[a.key(recv)] {
+		desc := call.Call.Name + "()"
+		if call.Call.Kind != ir.CallFunction {
+			desc = "->" + desc
+		}
+		for _, arg := range a.queryArgs(call) {
+			for _, parts := range a.queryTexts(arg, a.textAt[call], &budget, map[string]bool{}) {
+				for _, p := range parts {
+					if p.value == nil {
+						continue
+					}
+					for _, it := range a.read(e, p.value, call.Span) {
+						// The message has the text as the request sent
+						// it: escaping for a quoted literal does not
+						// make it safe to print.
+						it.kinds = (it.kinds | it.kinds>>escapedShift | it.kinds>>bareShift) & plainKinds
+						out = join(out, fact{it}.step(a.path, in.Span, "quoted in the error message of `"+desc+"` when the query fails"))
+					}
+				}
+			}
+		}
+	}
+	return out
 }
