@@ -219,6 +219,11 @@ type Model struct {
 	// read from it later. Names are without the dollar sign.
 	Stores []string
 
+	// Database is the kind of the sinks that run a database query. The
+	// text of the query they are given is read: what it writes to a
+	// table, a later query may read back. Zero turns this off.
+	Database Kinds
+
 	Templates     []Template
 	EntryPoints   []EntryPoint
 	ObjectSources []ObjectSource

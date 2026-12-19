@@ -1060,7 +1060,7 @@ c.php:2:25: Untrusted data from `$_GET["a"]` reaches `echo` [php/reflected-xss]
 
 ### Includes and globals
 
-This section covers the three ways data moves between scripts: an include, a global variable and the session.
+This section covers the ways data moves between scripts: an include, a global variable, the session and a database table.
 
 An included file runs in the scope of the `include` statement, so the top-level code of the file is analyzed once, as a unit, for everything that includes it.
 
@@ -1196,10 +1196,76 @@ The store only grows, and the units that read it are analyzed again when it does
 * An object kept in the session is one value. If any request data is stored in the object, every read of the object from the session is tainted.
 * The session helpers of a framework, such as `session()` and `$request->session()` in Laravel, are not part of the store.
 
+**Database tables.** A table is a store of the same kind, with one entry for each column. The analysis has no model of the database: it reads the text of the queries. At every call that is a sink of the `sql` kind, the query argument is followed back through the concatenations and the variables that built it, to constant text with a mark where each run-time value stands. Three shapes are understood:
+
+| Query | Effect |
+| --- | --- |
+| `INSERT INTO t (a, b) VALUES (x, y)`, `REPLACE INTO ...` | The request data in `x` goes to the entry `t.a`, that in `y` to `t.b`. Without a column list, or with several rows, it goes to an entry that every read of `t` sees. |
+| `UPDATE t SET a = x, b = y WHERE ...` | The same, for each assignment. What stands after `WHERE` selects rows and is not stored. |
+| `SELECT a, b FROM t JOIN u ...` | The result of the call holds what the entries `a` and `b` of `t` and of `u` hold. `*`, an expression or a function in the list takes every column of the tables. |
+
+The data is kept as the database keeps it: escaping for a quoted literal is undone, so a value that went through `mysqli_real_escape_string` on its way in is dangerous again for SQL when it comes out, and it was never safe for HTML. A value the code made harmless before the query, with a cast or a hash, stores nothing.
+
+```php
+<?php
+$message = mysqli_real_escape_string($c, $_POST['msg']);
+$name = mysqli_real_escape_string($c, $_POST['name']);
+$age = (int) $_POST['age'];
+$query = "INSERT INTO guestbook ( comment, name, age ) VALUES ( '$message', '$name', $age );";
+mysqli_query($c, $query);
+```
+
+```php
+<?php
+function book($c) {
+    $query = "SELECT name, comment FROM guestbook";
+    $result = mysqli_query($c, $query);
+    while ($row = mysqli_fetch_row($result)) {
+        echo "<b>{$row[0]}</b>";
+    }
+    $r2 = mysqli_query($c, "SELECT age FROM guestbook");
+    $row = mysqli_fetch_assoc($r2);
+    echo $row['age'];
+    $r3 = mysqli_query($c, "SELECT title FROM posts");
+    echo mysqli_fetch_assoc($r3)['title'];
+}
+```
+
+```text
+show.php:6:9: Untrusted data from `$_POST["msg"]` reaches `echo` [php/reflected-xss]
+    echo "<b>{$row[0]}</b>";
+      1. add.php:2  user input enters through `$_POST["msg"]`
+      2. add.php:6  stored in the table `guestbook`
+      3. show.php:4  read back from the table `guestbook`, where an earlier request stored it
+      4. show.php:4  assigned to `$result`
+      5. show.php:5  returned by `mysqli_fetch_row()`
+      6. show.php:5  assigned to `$row`
+      7. show.php:6  reaches `echo`
+show.php:6:9: Untrusted data from `$_POST["name"]` reaches `echo` [php/reflected-xss]
+    echo "<b>{$row[0]}</b>";
+      1. add.php:3  user input enters through `$_POST["name"]`
+      2. add.php:6  stored in the table `guestbook`
+      3. show.php:4  read back from the table `guestbook`, where an earlier request stored it
+      4. show.php:4  assigned to `$result`
+      5. show.php:5  returned by `mysqli_fetch_row()`
+      6. show.php:5  assigned to `$row`
+      7. show.php:6  reaches `echo`
+
+2 findings in 2 files
+```
+
+`age` was cast to a number and `posts` is another table, so the last two `echo` are not reported. A variable such as `$query` is given one text after another in the same function; a call runs the text given last before it in its block, and when the block gives none, any of the texts of the function. Its limits:
+
+* The table must be written in the text. A table name built from a prefix variable, a query made by a query builder or an ORM, and a query whose text comes from another function are not read.
+* Prepared statements store nothing: the values are bound later, in another call.
+* The row is one value. `SELECT name, comment` followed by `$row[0]` reads both columns, so a clean column read next to a tainted one is reported.
+* Columns are matched by name, without the schema: two tables of the same name are one, and an alias in the select list (`a AS b`) is read as the column `a`.
+* As with the session, the order of requests is not known and nothing is ever removed.
+
 * **Output through parameters.** A callee does not write back to its arguments. Only the receiver is updated. Taint that a function stores in an object it receives as a parameter, or in a by-reference parameter, is lost to the caller. The exception is a function of the model with a flow to `arg[N]`.
 * **Functions do not write globals.** `global $x; $x = ...` in a function does not reach the store. Static properties are tracked inside one function and through includes, not between functions.
 * **Exceptions carry no taint.** The variable of a `catch` is clean.
-* **No second-order flows through a database or a file.** Data read from them is not a source, unless the model names the call that reads it. The session is followed ([Includes and globals](#includes-and-globals)).
+* **No second-order flows through a file.** Data read from a file is not a source, unless the model names the call that reads it. The session and the database tables whose queries are written in the code are followed ([Includes and globals](#includes-and-globals)).
 * **Dynamic includes with no constant part are not followed**, and neither is a path that ends in constant text that matches no file.
 * **Views are found by constant names only.** `view('pages.' . $page)` hands nothing to any template ([Laravel and Blade](#laravel-and-blade)).
 * **Other dynamic calls are unknown code.** `$obj->$m()`, and `$f($x)` where `$f` may hold several values, give the join of the arguments and do not use summaries or sinks.

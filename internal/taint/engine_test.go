@@ -675,3 +675,65 @@ func TestSessionOutlivesTheRequest(t *testing.T) {
 		}
 	})
 }
+
+func TestTablesOutliveTheRequest(t *testing.T) {
+	add := "<?php\n$msg = mysqli_real_escape_string($c, $_POST['msg']);\n$age = (int) $_POST['age'];\n$hash = md5($_POST['pass']);\n" +
+		"$query = \"INSERT INTO book ( comment, age, pass ) VALUES ( '$msg', $age, '$hash' )\";\nmysqli_query($c, $query);\n"
+	read := func(query, use string) string {
+		return "<?php\nfunction show($c) {\n  $result = mysqli_query($c, \"" + query + "\");\n  $row = mysqli_fetch_assoc($result);\n  " + use + "\n}\n"
+	}
+	tests := []struct {
+		name  string
+		write string
+		read  string
+		want  []string
+	}{
+		{"a column read back and printed", add, read("SELECT comment FROM book", "echo $row['comment'];"), []string{"b.php:5 " + xss}},
+		{"every column", add, read("SELECT * FROM book WHERE id = 1", "echo $row['comment'];"), []string{"b.php:5 " + xss}},
+		{"a column that holds a number", add, read("SELECT age FROM book", "echo $row['age'];"), nil},
+		{"a column that holds a hash", add, read("SELECT pass FROM book", "echo $row['pass'];"), nil},
+		{"another table", add, read("SELECT comment FROM posts", "echo $row['comment'];"), nil},
+		{"escaped when printed", add, read("SELECT comment FROM book", "echo htmlspecialchars($row['comment']);"), nil},
+		{"escaping for the query is undone by the database", add,
+			read("SELECT comment FROM book", "mysqli_query($c, \"SELECT 1 FROM t WHERE c = '\" . $row['comment'] . \"'\");"),
+			[]string{"b.php:5 " + sqli}},
+		{"a join reads both tables", add, read("SELECT b.comment, u.name FROM users u JOIN book b ON b.user = u.id", "echo $row['comment'];"), []string{"b.php:5 " + xss}},
+		{"update with a where clause",
+			"<?php\n$q = \"UPDATE users SET first_name = '\" . $_POST['first'] . \"' WHERE user_id = \" . $_POST['id'];\nmysqli_query($c, $q);\n",
+			read("SELECT first_name, user_id FROM users", "echo $row['first_name'];"), []string{"a.php:3 " + sqli, "b.php:5 " + xss}},
+		{"what selects the rows is not stored",
+			"<?php\n$q = \"UPDATE users SET seen = 1 WHERE name = '\" . addslashes($_POST['name']) . \"'\";\nmysqli_query($c, $q);\n",
+			read("SELECT name FROM users", "echo $row['name'];"), nil},
+		{"values without a column list",
+			"<?php\nmysqli_query($c, \"INSERT INTO log VALUES (NULL, '\" . addslashes($_SERVER['HTTP_USER_AGENT']) . \"')\");\n",
+			read("SELECT agent FROM log", "echo $row['agent'];"), []string{"b.php:5 " + xss}},
+		{"the query a variable holds where it runs",
+			"<?php\n$q = \"INSERT INTO a (v) VALUES ('\" . addslashes($_GET['v']) . \"')\";\nmysqli_query($c, $q);\n$q = \"INSERT INTO b (v) VALUES ('x')\";\nmysqli_query($c, $q);\n",
+			read("SELECT v FROM b", "echo $row['v'];"), nil},
+		{"a query built with .=",
+			"<?php\n$q = \"INSERT INTO a (v) \";\n$q .= \"VALUES ('\" . addslashes($_GET['v']) . \"')\";\nmysqli_query($c, $q);\n",
+			read("SELECT v FROM a", "echo $row['v'];"), []string{"b.php:5 " + xss}},
+		{"a method of an unknown connection",
+			"<?php\n$db->query(\"INSERT INTO a (v) VALUES ('\" . addslashes($_GET['v']) . \"')\");\n",
+			"<?php\nforeach ($db->query(\"SELECT v FROM a\") as $row) {\n  echo $row['v'];\n}\n", []string{"b.php:3 " + xss}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			program(t, tc.want, tc.write, tc.read)
+		})
+	}
+	t.Run("the trace names the table", func(t *testing.T) {
+		findings := analyze(t, add, read("SELECT comment FROM book", "echo $row['comment'];"))
+		if len(findings) != 1 {
+			t.Fatalf("got %d findings, want 1", len(findings))
+		}
+		var got []string
+		for _, s := range findings[0].Trace {
+			got = append(got, fmt.Sprintf("%s:%d: %s", s.Location.Path, s.Location.Start.Line, s.Message))
+		}
+		want := "a.php:6: stored in the table `book`\nb.php:3: read back from the table `book`, where an earlier request stored it"
+		if !strings.Contains(strings.Join(got, "\n"), want) {
+			t.Errorf("trace:\n%s\nwant it to contain:\n%s", strings.Join(got, "\n"), want)
+		}
+	})
+}
