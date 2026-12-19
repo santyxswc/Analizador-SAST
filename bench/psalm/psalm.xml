@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<!--
+  @file psalm.xml
+  @brief Psalm configuration for the DVWA benchmark. Default checks, plus the two options Psalm itself
+         suggests for code without autoloading (allFunctionsGlobal, allConstantsGlobal).
+         Taint analysis is enabled on the command line.
+  @author Santiago Caicedo
+-->
+<psalm
+    errorLevel="8"
+    resolveFromConfigFile="true"
+    findUnusedCode="false"
+    findUnusedBaselineEntry="false"
+    allFunctionsGlobal="true"
+    allConstantsGlobal="true"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns="https://getpsalm.org/schema/config"
+    xsi:schemaLocation="https://getpsalm.org/schema/config /tool/vendor/vimeo/psalm/config.xsd"
+>
+    <projectFiles>
+        <directory name="src"/>
+    </projectFiles>
+</psalm>

@@ -1,0 +1,13 @@
+{
+    "name": "santyxswc/sink-php-bench-psalm",
+    "description": "Pinned Psalm used by bench/run.sh. Installed with --no-scripts --no-plugins.",
+    "type": "project",
+    "license": "Apache-2.0",
+    "require": {
+        "vimeo/psalm": "7.44.0"
+    },
+    "config": {
+        "allow-plugins": false,
+        "sort-packages": true
+    }
+}

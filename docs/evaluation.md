@@ -12,12 +12,16 @@ What was measured:
   seven rules, each of the low, medium and high levels was read to decide
   whether the weakness is present in that level's code, and whether the scan
   reported it.
+* Comparison: Psalm and Semgrep Community Edition were run on the same commit
+  and scored against the same list of vulnerable locations, with the time and
+  memory of each tool. See
+  [Comparison with Psalm and Semgrep](#comparison-with-psalm-and-semgrep).
 
 | Item | Value |
 |------|-------|
-| Tool | `sink-php` v0.3.0 |
+| Tool | `sink-php` v0.4.0 |
 | Target | DVWA, upstream `master`, commit `5c41a21910ff71d9aabfa356193c2fb9af035661` (2026-12-11) |
-| Date | 2026-12-18 |
+| Date | 2026-12-19 |
 | Command | `sink-php scan . --stats -o dvwa-eval.txt`, run from the DVWA root |
 | Rules | the built-in pack: `php/sql-injection`, `php/reflected-xss`, `php/command-injection`, `php/file-inclusion`, `php/path-traversal`, `php/code-injection`, `php/unsafe-deserialization` |
 | Sources | `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`; the request-controlled keys of `$_SERVER` (`HTTP_*`, `REQUEST_URI`, `PHP_SELF`, ...); `$_FILES[...]['name']`, `['type']` and `['full_path']`; `file_get_contents('php://input')` and `fopen('php://input')` |
@@ -40,34 +44,34 @@ behaves on this code, not on PHP applications in general.
 
 ## Summary
 
-Precision (79 findings):
+Precision (82 findings):
 
 | Verdict | Count |
 |---------|-------|
-| TP | 55 |
+| TP | 58 |
 | True flow, low impact | 12 |
 | FP | 12 |
-| **Total** | **79** |
-| Precision, TP only | 55 / 79 = 69.6% |
-| Precision, TP and true flows | 67 / 79 = 84.8% |
+| **Total** | **82** |
+| Precision, TP only | 58 / 82 = 70.7% |
+| Precision, TP and true flows | 70 / 82 = 85.4% |
 
 Recall (in-scope intended weaknesses, module x level, low/medium/high only):
 
 | Item | Count |
 |------|-------|
 | In-scope units | 25 |
-| Detected | 18 |
-| Missed | 7 |
-| **Recall** | **18 / 25 = 72.0%** |
-| Recall without stored and DOM XSS (out of scope by design, 6 units) | 18 / 19 = 94.7% |
+| Detected | 19 |
+| Missed | 6 |
+| **Recall** | **19 / 25 = 76.0%** |
+| Recall without stored and DOM XSS (out of scope by design, 6 units) | 19 / 19 = 100.0% |
 
 Scope: a unit is in scope when the module's intended weakness is an injection
 flaw that one of the seven rules names, and the attacker's data reaches the
-sink by taint from a modelled source within one request. The 25 units are:
+sink by taint from a modelled source, within one request or through the
+session (`sqli` high). The 25 units are:
 `exec`, `fi`, `sqli`, `sqli_blind`, `xss_r`, `xss_s`, `xss_d` and `csp` at
-three levels each (24), and `api` at high (1). The 7 misses are `sqli` high,
-`xss_s` low, medium and high, and `xss_d` low, medium and high (see
-[Misses](#misses)).
+three levels each (24), and `api` at high (1). The 6 misses are `xss_s` low,
+medium and high, and `xss_d` low, medium and high (see [Misses](#misses)).
 
 Real flaws that are not the intended weakness of their module are not counted
 in recall. Many TPs are of this kind: SQL injection in `brute`, `bac` and
@@ -87,7 +91,7 @@ reported source line is the first line of the statement, not the line of the
 source itself (for example `cryptography/source/low.php:52` for a
 `$_SERVER['PHP_SELF']` on line 56).
 
-### php/reflected-xss (42)
+### php/reflected-xss (43)
 
 | Location | Source | Verdict | Reason |
 |----------|--------|---------|--------|
@@ -123,6 +127,7 @@ source itself (for example `cryptography/source/low.php:52` for a
 | dvwaPage.inc.php:389 | `$_SERVER['PHP_SELF']` (cryptography/source/medium.php:99) | TP | Cryptography, medium. Same construct (line 100). |
 | dvwaPage.inc.php:497 | `$_POST['username']` (csrf/test_credentials.php:12) | TP | CSRF helper page. The name is printed in `Wrong password for '...'`; escaping for SQL does not touch `<>`; no anti-CSRF token. |
 | dvwaPage.inc.php:497 | `$_POST['id']` (sqli/session-input.php:12) | TP | SQL Injection helper page. The value is stored in the session and printed raw in the same response. |
+| dvwaPage.inc.php:389 | `$_POST['id']` (sqli/session-input.php:12), read back from `$_SESSION['id']` (sqli/source/high.php:5) | TP | SQL Injection, high. The id kept in the session is printed in each result row (line 20). `1' UNION SELECT 1,2 #<script>...</script>` returns a row. The value is set by a POST to `session-input.php`, which has no anti-CSRF token, and below impossible the session cookie has no `SameSite` attribute. |
 | dvwaPage.inc.php:497 | `$_GET['id']`, `$_GET['security']` (view_source.php:12-13) | TP (2) | Source viewer, any level. Both printed raw in `<h2>` (line 88). |
 | vulnerabilities/csp/source/jsonp.php:12 | `$_GET['callback']` | TP | CSP Bypass, high. JSONP callback: served as `application/json`, so not HTML, but loaded as a script it runs attacker JavaScript under `script-src 'self'`. This is the intended gadget. |
 | api/src/HealthController.php:184 | `php://input` (HealthController.php:46) | FP | API `health/echo`. The value is passed through `json_encode` and the response is `Content-Type: application/json` (api/public/index.php:12). Not rendered as HTML, and a JSON object is not valid as a script. |
@@ -131,7 +136,7 @@ source itself (for example `cryptography/source/low.php:52` for a
 | api/src/UserController.php:295 | `php://input` (UserController.php:161) | FP | API `user` create. Same. |
 | api/src/UserController.php:295 | `php://input` (UserController.php:215) | FP | API `user` update. Same. |
 
-### php/sql-injection (14)
+### php/sql-injection (16)
 
 | Location | Source | Verdict | Reason |
 |----------|--------|---------|--------|
@@ -143,6 +148,8 @@ source itself (for example `cryptography/source/low.php:52` for a
 | sqli/source/low.php:34 | `$_REQUEST['id']` | TP | SQL Injection, low (SQLite branch). |
 | sqli/source/medium.php:12 | `$_POST['id']` (line 5) | TP | SQL Injection, medium (MySQL branch). `mysqli_real_escape_string` at line 7, then `WHERE user_id = $id` without quotes at line 11: `1 OR 1=1` has nothing to escape and returns every row. |
 | sqli/source/medium.php:30 | `$_POST['id']` (line 5) | TP | SQL Injection, medium (SQLite branch). Same query text, same escape, on the SQLite connection. |
+| sqli/source/high.php:11 | `$_POST['id']` (sqli/session-input.php:12), read back from `$_SESSION['id']` (line 5) | TP | SQL Injection, high (MySQL branch). Intended weakness: the id is kept in the session by `session-input.php` in one request and placed in a quoted string in the next. |
+| sqli/source/high.php:31 | same | TP | SQL Injection, high (SQLite branch). |
 | sqli_blind/source/low.php:13 | `$_GET['id']` | TP | Blind SQL Injection, low (MySQL branch). |
 | sqli_blind/source/low.php:34 | `$_GET['id']` | TP | Blind SQL Injection, low (SQLite branch). |
 | sqli_blind/source/medium.php:15 | `$_POST['id']` (line 5) | TP | Blind SQL Injection, medium (MySQL branch, the default). Escaped at line 10, used without quotes at line 13. |
@@ -213,7 +220,7 @@ hand. Weak filters that can still be bypassed count as present.
 | fi | high | yes | yes | `fnmatch("file*")` allows `file://`. |
 | sqli | low | yes | yes | |
 | sqli | medium | yes | yes | Both branches. `mysqli_real_escape_string` on a value used without quotes; the trace says it is placed outside quotes. |
-| sqli | high | yes | **no** | Value read from `$_SESSION`, written by another request. |
+| sqli | high | yes | yes | Both branches. Value read from `$_SESSION`, kept there by `session-input.php` in an earlier request; followed by the session store. |
 | sqli_blind | low | yes | yes | |
 | sqli_blind | medium | yes | yes | Both branches. The MySQL branch (the default) escapes a value used without quotes; the SQLite branch does not escape. |
 | sqli_blind | high | yes | yes | Cookie source. |
@@ -352,23 +359,18 @@ are not read as building a string, so the value keeps its escaped state and
 other limits of the quoting context are in
 [Quoting context](design.md#quoting-context).
 
-### Session as a source, written by another request (sqli high)
+### Session: what the store does not cover (not in DVWA, not counted)
 
-The value comes from `$_SESSION['id']`, which `sqli/session-input.php` sets
-from `$_POST['id']` in a separate request. `$_SESSION` is not a source, and
-the analysis has no notion of state shared between requests.
-
-```php
-// vulnerabilities/sqli/source/high.php:3-10
-if( isset( $_SESSION [ 'id' ] ) ) {
-	$id = $_SESSION[ 'id' ];
-	...
-	$query  = "SELECT first_name, last_name FROM users WHERE user_id = '$id' LIMIT 1;";
-```
-
-Feature that would address it: a store model that links writes to a
-`$_SESSION` key in one entry point with reads of the same key in another. A
-cheaper option is to treat `$_SESSION` reads as a low-precision source.
+`sqli` high was a miss until v0.3.0: the id comes from `$_SESSION['id']`,
+which `sqli/session-input.php` sets from `$_POST['id']` in an earlier request.
+v0.4.0 keeps request data written to a session key and follows it to the
+reads of that key in other scripts, so both branches of `sqli` high are
+reported, with a trace from `session-input.php:12`. The store has limits that
+DVWA does not exercise: a function that stores one of its parameters keeps
+nothing, the order of requests is not known (a value is reported even if the
+script that keeps it can only run after the one that reads it), an object
+kept in the session is one value, and the session helpers of frameworks are
+not followed. See [Includes and globals](design.md#includes-and-globals).
 
 ### Stored XSS (xss_s low, medium, high)
 
@@ -386,8 +388,8 @@ $query  = "INSERT INTO guestbook ( comment, name ) VALUES ( '$message', '$name' 
 $query  = "SELECT name, comment FROM guestbook";
 ```
 
-Feature that would address it: the same store model as for the session,
-keyed by table and column.
+Feature that would address it: a store like the one for the session, keyed
+by table and column.
 
 ### DOM XSS (xss_d low, medium, high)
 
@@ -417,20 +419,20 @@ request chose", which is a file inclusion in all but name.
 
 The first run of this evaluation used an earlier state of the tool, before
 validation guards and before the sources beyond the four request arrays, with
-the same DVWA commit. The columns "v0.2.0" and "v0.3.0" are the tags of those names; v0.3.0 adds
-quoting context.
+the same DVWA commit. The columns "v0.2.0", "v0.3.0" and "v0.4.0" are the
+tags of those names; v0.3.0 adds quoting context and v0.4.0 the session store.
 
-| Item | First run | v0.2.0 | v0.3.0 |
-|------|-----------|-----------|-----------|
-| Findings | 66 | 76 | 79 |
-| TP | 41 | 52 | 55 |
-| True flow, low impact | 13 | 12 | 12 |
-| FP | 12 | 12 | 12 |
-| Precision, TP only | 62.1% | 68.4% | 69.6% |
-| Precision, TP and true flows | 81.8% | 84.2% | 84.8% |
-| Detected units | 16 / 25 | 17 / 25 | 18 / 25 |
-| Recall | 64.0% | 68.0% | 72.0% |
-| Recall without stored and DOM XSS | 84.2% | 89.5% | 94.7% |
+| Item | First run | v0.2.0 | v0.3.0 | v0.4.0 |
+|------|-----------|--------|--------|--------|
+| Findings | 66 | 76 | 79 | 82 |
+| TP | 41 | 52 | 55 | 58 |
+| True flow, low impact | 13 | 12 | 12 | 12 |
+| FP | 12 | 12 | 12 | 12 |
+| Precision, TP only | 62.1% | 68.4% | 69.6% | 70.7% |
+| Precision, TP and true flows | 81.8% | 84.2% | 84.8% | 85.4% |
+| Detected units | 16 / 25 | 17 / 25 | 18 / 25 | 19 / 25 |
+| Recall | 64.0% | 68.0% | 72.0% | 76.0% |
+| Recall without stored and DOM XSS | 84.2% | 89.5% | 94.7% | 100.0% |
 
 * Validation guards (`is_numeric`, `in_array` with a constant list, anchored
   `preg_match`): 7 FPs removed (`bac` medium 4, `exec` impossible 2, `fi`
@@ -452,13 +454,225 @@ quoting context.
   `mysqli_real_escape_string` and use it without quotes. `sqli` medium and
   `sqli_blind` medium turn into detected. The other 76 findings and their
   verdicts are the same.
+* Session store: 3 TPs added. Two SQL injections in `sqli` high
+  (`sqli/source/high.php:11` and `:31`, MySQL and SQLite branches) and one
+  XSS at `dvwaPage.inc.php:389`, the same id printed at
+  `sqli/source/high.php:20`. All three start at `sqli/session-input.php:12`.
+  `sqli` high turns into detected. The other 79 findings and their verdicts
+  are the same.
+
+## Comparison with Psalm and Semgrep
+
+`sink-php`, Psalm and Semgrep Community Edition were run on the same DVWA
+commit and scored against one list of vulnerable locations. The benchmark is
+in [bench/](../bench/README.md) and runs with one command, `bench/run.sh`. It
+builds the tool, fetches DVWA, installs the pinned tools, runs each one three
+times, and prints the tables below.
+
+| Tool | Version | Configuration |
+|------|---------|---------------|
+| `sink-php` | v0.4.0 | Built-in rules |
+| Psalm | 7.44.0, PHP 8.5.14 in the `composer:2.11.4` image | `--taint-analysis`; default configuration plus `allFunctionsGlobal` and `allConstantsGlobal`, which Psalm's own messages suggest for code without an autoloader; no plugin |
+| Semgrep CE | 1.190.0 | Registry packs `p/php` and `p/phpcs-security-audit`, no login, metrics off. Taint analysis inside one function only |
+
+### Ground truth and counting
+
+The list, [bench/dvwa-truth.csv](../bench/dvwa-truth.csv), has 73
+locations. 68 come from this document: the intended weaknesses of the
+[Coverage](#coverage-of-dvwa-modules) table and the flaws found while triaging
+the 82 findings above. 5 were added because Psalm reported them, the code was
+read, and they are real (see below). Semgrep reported no real flaw outside the
+list. 9 locations are of low impact ("true flow, low impact", defined at the
+top of this document) and are not scored. Every other
+finding of the three tools was read; the 31 locations judged not exploitable
+are in [bench/dvwa-triage.csv](../bench/dvwa-triage.csv), each with its
+reason.
+
+The unit here is a location, not a finding: several findings on the same
+location count once, for TPs and for FPs alike. A location lists the sink
+statement and the statement that builds its argument, because Semgrep reports
+the line where a query string is built and the other two report the call.
+XSS findings at the page renderer (`dvwaPage.inc.php:389`) are told apart by
+the trace. The details are in [bench/README.md](../bench/README.md#ground-truth-and-matching).
+
+Counted by location, the 82 findings of `sink-php` are 53 TPs, 10 FPs and 9
+locations of low impact. The 58 TP findings of the [Summary](#summary) become
+53 because some pairs share a location (the two hidden inputs of `captcha`
+low and medium, the two parameters of `view_help.php:22`, `view_source.php:66`
+and `view_source.php` printing both parameters); the 12 FP findings become 10
+because the `order` and `user` API controllers echo two flows each.
+
+### Results
+
+| Tool | Findings | TP | FP | Misses | Precision | Recall |
+|------|----------|----|----|--------|-----------|--------|
+| `sink-php` | 82 | 53 | 10 | 11 | 53 / 63 = 84.1% | 53 / 64 = 82.8% |
+| Psalm | 79 | 25 | 22 | 39 | 25 / 47 = 53.2% | 25 / 64 = 39.1% |
+| Semgrep CE | 54 | 20 | 8 | 44 | 20 / 28 = 71.4% | 20 / 64 = 31.2% |
+
+64 locations of high impact. "Findings" is the raw number in the seven
+classes, before grouping by location.
+
+Per class, TP / FP / misses:
+
+| Class | Locations | `sink-php` | Psalm | Semgrep CE |
+|-------|-----------|------------|-------|------------|
+| SQL injection (CWE-89) | 16 | 16 / 0 / 0 | 10 / 2 / 6 | 10 / 4 / 6 |
+| XSS (CWE-79) | 36 | 25 / 8 / 11 | 6 / 10 / 30 | 1 / 0 / 35 |
+| Command injection (CWE-78) | 7 | 7 / 0 / 0 | 7 / 2 / 0 | 7 / 2 / 0 |
+| File inclusion (CWE-98) | 3 | 3 / 0 / 0 | 0 / 0 / 3 | 0 / 0 / 3 |
+| Path traversal (CWE-22) | 2 | 2 / 2 / 0 | 2 / 8 / 0 | 2 / 2 / 0 |
+| Code injection (CWE-94) | 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| Deserialization (CWE-502) | 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Intended weaknesses (the 25 module and level units of the
+[Coverage](#coverage-of-dvwa-modules) table), detected when one of their
+locations is reported:
+
+| Tool | Detected | Missed |
+|------|----------|--------|
+| `sink-php` | 19 / 25 (76.0%) | `xss_s` and `xss_d` at all levels |
+| Psalm | 11 / 25 (44.0%) | `xss_r` and `fi` at all levels, `csp` low and medium, `xss_s` and `xss_d` at all levels |
+| Semgrep CE | 9 / 25 (36.0%) | the same as Psalm, plus `sqli` medium and high |
+
+Outside the seven classes, not scored: Psalm reports `TaintedHardcodedSecret`
+(14), `TaintedSSRF` (9), `TaintedUrlScheme` (5), `TaintedRedirect` (4),
+`TaintedTimingComparison` (3) and `TaintedCookie` (1); Semgrep reports
+`weak-crypto` (21) and `phpinfo-use` (1).
+
+Time and peak memory of one scan of DVWA, median of three runs:
+
+| Tool | Wall time | Range of the three runs | Peak memory (RSS) |
+|------|-----------|-------------------------|-------------------|
+| `sink-php` | 0.08 s | 0.08 to 0.08 s | 39 MB |
+| Psalm | 11.07 s | 10.61 to 11.13 s | 160 MB |
+| Semgrep CE | 2.65 s | 2.39 to 2.79 s | 169 MB |
+
+Machine: AMD Ryzen 7 5700G (8 cores, 16 threads), 39 GB of RAM, Linux. The
+runs were made while other work was running on the machine, so the times are
+approximate; an earlier run of v0.3.0 under heavier load gave medians of
+0.12 s, 20.6 s and 7.2 s. Times are measured with `time -v`: for Psalm inside its container,
+so Docker's start-up is not counted, and it runs on one process because the
+image has no `pcntl`. Peak memory is that of the largest single process.
+
+### Reading
+
+**Flows across files and functions.** Every DVWA module builds `$html` in a
+level file that `index.php` includes through a path made from a variable, and
+prints it through `dvwaHtmlEcho()`:
+
+```php
+// vulnerabilities/xss_r/index.php:32
+require_once DVWA_WEB_PAGE_TO_ROOT . "vulnerabilities/xss_r/source/{$vulnerabilityFile}";
+```
+
+`sink-php` resolves includes whose directory is a constant and follows the
+value into the renderer, which gives its 24 XSS locations. Psalm does not
+follow this include, so the value built in `xss_r/source/low.php:8` never
+reaches an `echo` it knows about, and the `$file` read by
+`include( $file )` at `fi/index.php:36` has no source: Psalm misses all
+`xss_r`, `fi` and most module XSS. Semgrep CE stays inside one function. Of
+35 XSS locations it reports one, `csp/source/jsonp.php:12`, where
+`$_GET['callback']` is echoed in the same statement.
+
+**Escaping in the wrong quoting context.** `sqli/source/medium.php:11`
+escapes the id with `mysqli_real_escape_string` and places it without quotes.
+`sink-php` and Psalm report it (Psalm says "tainted SQL outside of quotes").
+Semgrep's `tainted-sql-string` lists `mysqli_real_escape_string` as a
+sanitizer whatever the context, so it misses `sqli` medium (both branches)
+and `sqli_blind` medium (MySQL branch).
+
+**Checks.** `exec/source/impossible.php:22` and `:26` run `ping` only after
+each octet passed `is_numeric()`. `sink-php` reads the check as a guard;
+Psalm and Semgrep report both lines. Semgrep also reports
+`bac/source/low.php:22` and `:35`, where the id passed
+`preg_match('/^\d+$/')` and `intval()`, and both tools report the two
+queries of `bac/source/medium.php` (lines 21-22 and 28-29) built after the
+same `preg_match`.
+
+**The session.** Both `sink-php` and Psalm link the write of
+`$_SESSION['id']` in `sqli/session-input.php:12` to its read in
+`sqli/source/high.php:5`, in a later request, and report the intended SQL
+injection of `sqli` high at line 11. `sink-php` also reports the SQLite branch
+(line 31) and the XSS of the same id printed at line 20; Psalm reports neither.
+Semgrep CE reports none of the three.
+
+**Database and error messages: where Psalm is better.** Psalm reports five
+real flaws that `sink-php` misses:
+
+* `bac/index.php:71`, a stored XSS. `X-Forwarded-For` is written into
+  `bac_log.ip_address` (by `bac/source/high.php:92-97` through a prepared
+  statement, and by low and medium through a raw query) and printed raw in
+  the access log of every level. Psalm models database columns. The column
+  holds 50 characters, enough for `<img src=x onerror=alert(1)>`.
+* `authbypass/get_user_data.php:40`, a stored XSS. Names written by
+  `change_user_details.php:47` are printed as JSON without a `Content-Type`
+  header, so as `text/html`. Psalm's trace for it is wrong: it starts at the
+  `bac_log` insert of `bac/source/low.php:81`, a query built by
+  concatenation, which the trace links to a read of the `users` table
+  (`database[P:]` in place of a named column). The sink is real.
+* `sqli/source/low.php:36`, `medium.php:32` and `high.php:33`, an XSS in the
+  SQLite branch. `dvwaPage.inc.php:595` turns on SQLite exceptions and the
+  page echoes `$e->getMessage()` raw. SQLite quotes the bad token in its
+  message: running the same calls in a separate PHP script gives
+  `unrecognized token: "x'<img src=x onerror=alert(1)>'"` for the quoted
+  levels and `no such column: <img src=x onerror=alert(1)>` for
+  `1 AND [<img src=x onerror=alert(1)>]` in medium, where the escape does not
+  touch `[`, `]`, `<` or `>`. Psalm treats every `Exception::getMessage()` as
+  tainted; the same model gives two FPs at
+  `cryptography/source/check_token_high.php:24` and
+  `check_token_impossible.php:24`, whose exceptions carry fixed text.
+
+**Psalm's other false positives and misses.** Five XSS and one path
+traversal are in `cryptography/source/oracle_attack.php`, a command-line
+script whose data comes from `getopt()`. Three path traversals are
+`move_uploaded_file()` in `upload/source/low.php:9`, `medium.php:18` and
+`high.php:20`, where `basename()` keeps the file in the upload folder (the
+module's real flaw is an unrestricted file type, which none of the seven
+classes covers). Psalm misses every SQLite branch, for example
+`sqli/source/low.php:34`: `$sqlite_db_connection` is a `global` with no
+known type, so `->query()` is not a sink.
+
+**Speed.** On DVWA `sink-php` is the fastest by two orders of magnitude.
+These times are for 176 files; the Laravel scan in the
+[README](../README.md#results) is a better measure of scale.
+
+In short, on this target `sink-php` has the highest recall and precision.
+Psalm finds what goes through the database and through exception messages,
+which `sink-php` does not model as sources; Semgrep CE finds what fits in one function and
+reports nothing that `sink-php` misses.
+
+### Published vulnerabilities
+
+The three tools were also run on the vulnerable reproductions of
+[testdata/cves](../testdata/cves/README.md). A tool reports the advisory's
+flow when it reports the class of the advisory on the line marked
+`expect:`.
+
+| Advisory | Class | Sink | `sink-php` | Psalm | Semgrep CE |
+|----------|-------|------|------------|-------|------------|
+| CVE-2017-11366 (Codiad) | CWE-78 | `Finder.php:25` | yes | yes | yes, by `exec-use`, which flags every non-constant command |
+| CVE-2024-40624 (TorrentPier) | CWE-502 | `tracks.php:20` | yes | yes | no |
+| CVE-2025-64519 (TorrentPier) | CWE-89 | `Database.php:17` | yes | no | no; reports the query string at `modcp.php:12`, where it is built |
+| CVE-2025-64714 (PrivateBin) | CWE-98 | `lib/Page.php:12` | yes | yes | no |
+| CVE-2026-41655 (Admidio) | CWE-22 | `Card.php:12` | yes | no | no |
+| CVE-2026-48030 (Pheditor) | CWE-78 | `terminal.php:23` | yes | yes | yes |
+| CVE-2026-52881 (MantisBT) | CWE-79 | `install.php:20` | yes | no | no |
+| CVE-2026-62858 (YOURLS) | CWE-98 | `functions.php:27` | yes | yes | no |
+| **Total** | | | **8 / 8** | **5 / 8** | **2 / 8** |
+
+Under the matching rules used for DVWA, which accept the statement that
+builds the query, Semgrep would also be credited with CVE-2025-64519 (3 / 8).
+These reproductions were written for `sink-php`'s test suite, and the cases
+were chosen among flaws it could plausibly reach. The table shows what the
+other tools do on the same shapes; it is not a fair recall test of them.
 
 ## Reproducing
 
 ```sh
 # Build the tool.
 git clone https://github.com/santyxswc/sink-php.git
-git -C sink-php checkout main
+git -C sink-php checkout v0.4.0
 cd sink-php
 go build -o sink-php-eval ./cmd/sink-php
 cd ..
@@ -476,6 +690,7 @@ cd DVWA
 ../sink-php/sink-php-eval dump ir vulnerabilities/sqli/source/medium.php
 ```
 
-The report should list 79 findings in 176 files. Building the tag `v0.2.0`
-instead gives the 76 findings without the three of quoting context. Every
-finding was reviewed by hand.
+The report should list 82 findings in 176 files. Building the tag `v0.3.0`
+instead gives the 79 findings without the three of the session store, and
+`v0.2.0` the 76 without the three of quoting context. Every finding was
+reviewed by hand.

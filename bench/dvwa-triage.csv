@@ -1,0 +1,32 @@
+id,cwe,locations,trace,tools,reason
+security-cookie-xss,79,dvwa/includes/dvwaPage.inc.php:389,dvwa/includes/dvwaPage.inc.php:204-206,sink-php,dvwaPage.inc.php:21-22 resets the cookie to a fixed level unless it is in an allow-list.
+brute-medium-xss,79,dvwa/includes/dvwaPage.inc.php:389,vulnerabilities/brute/source/medium.php:5,sink-php,The name is printed only when the escaped value equals a stored user name.
+brute-high-xss,79,dvwa/includes/dvwaPage.inc.php:389,vulnerabilities/brute/source/high.php:8,sink-php,Same condition as medium.
+brute-impossible-xss,79,dvwa/includes/dvwaPage.inc.php:389,vulnerabilities/brute/source/impossible.php:8,sink-php,Same condition with a prepared statement.
+upload-impossible-xss,79,dvwa/includes/dvwaPage.inc.php:389,vulnerabilities/upload/source/impossible.php:8-9,sink-php,Only the extension reaches the output and line 26 accepts only jpg jpeg or png.
+api-health-echo-xss,79,vulnerabilities/api/src/HealthController.php:184,,sink-php psalm,Value is json_encode'd and served as application/json (api/public/index.php:12).
+api-order-xss,79,vulnerabilities/api/src/OrderController.php:334,,sink-php psalm,Same: JSON-encoded and served as JSON.
+api-user-xss,79,vulnerabilities/api/src/UserController.php:295,,sink-php psalm,Same: JSON-encoded and served as JSON.
+check-token-high-xss,79,vulnerabilities/cryptography/source/check_token_high.php:24,,psalm,The only exception messages are fixed text plus strlen() (token_library_high.php:12-28); Psalm treats every Exception::getMessage() as tainted.
+check-token-impossible-xss,79,vulnerabilities/cryptography/source/check_token_impossible.php:24,,psalm,Same as high.
+oracle-attack-xss-66,79,vulnerabilities/cryptography/source/oracle_attack.php:66,,psalm,Command-line attack script: the data comes from getopt() and from the reply of a server named on the command line; no web request controls it.
+oracle-attack-xss-72,79,vulnerabilities/cryptography/source/oracle_attack.php:72,,psalm,Command-line attack script: the data comes from getopt() and from the reply of a server named on the command line; no web request controls it.
+oracle-attack-xss-245,79,vulnerabilities/cryptography/source/oracle_attack.php:245,,psalm,Command-line attack script: the data comes from getopt() and from the reply of a server named on the command line; no web request controls it.
+oracle-attack-xss-262,79,vulnerabilities/cryptography/source/oracle_attack.php:262,,psalm,Command-line attack script: the data comes from getopt() and from the reply of a server named on the command line; no web request controls it.
+oracle-attack-xss-269,79,vulnerabilities/cryptography/source/oracle_attack.php:269,,psalm,Command-line attack script: the data comes from getopt() and from the reply of a server named on the command line; no web request controls it.
+oracle-attack-file,22,vulnerabilities/cryptography/source/oracle_attack.php:49,,psalm,Same command-line script; the URL comes from getopt().
+upload-impossible-path-34,22,vulnerabilities/upload/source/impossible.php:34,,sink-php psalm,The path holds a random name and an extension restricted to jpg jpeg or png at line 26; PHP strips directory parts from the client file name.
+upload-impossible-path-38,22,vulnerabilities/upload/source/impossible.php:38,,sink-php psalm,The path holds a random name and an extension restricted to jpg jpeg or png at line 26; PHP strips directory parts from the client file name.
+upload-impossible-path-43,22,vulnerabilities/upload/source/impossible.php:43,,sink-php psalm,The path holds a random name and an extension restricted to jpg jpeg or png at line 26; PHP strips directory parts from the client file name.
+upload-impossible-path-54,22,vulnerabilities/upload/source/impossible.php:54,,sink-php psalm,The path holds a random name and an extension restricted to jpg jpeg or png at line 26; PHP strips directory parts from the client file name.
+upload-low-path,22,vulnerabilities/upload/source/low.php:9,,psalm,basename() removes directory parts so the file stays in hackable/uploads/. The module's flaw is an unrestricted file type (CWE-434) which is outside the seven classes.
+upload-medium-path,22,vulnerabilities/upload/source/medium.php:18,,psalm,Same as low.
+upload-high-path,22,vulnerabilities/upload/source/high.php:20,,psalm,Same as low.
+exec-impossible-22,78,vulnerabilities/exec/source/impossible.php:22,,psalm semgrep,Each octet passes is_numeric() before the address is rebuilt.
+exec-impossible-26,78,vulnerabilities/exec/source/impossible.php:26,,psalm semgrep,Each octet passes is_numeric() before the address is rebuilt.
+bac-low-id-sql-22,89,vulnerabilities/bac/source/low.php:22,,semgrep,preg_match('/^\d+$/') at line 16 and intval() at line 19.
+bac-low-id-sql-35,89,vulnerabilities/bac/source/low.php:35,,semgrep,preg_match('/^\d+$/') at line 16 and intval() at line 19.
+bac-medium-id-sql-21,89,vulnerabilities/bac/source/medium.php:21-22,,psalm semgrep,preg_match('/^\d+$/') at line 14 admits digits only.
+bac-medium-id-sql-28,89,vulnerabilities/bac/source/medium.php:28-29,,psalm semgrep,preg_match('/^\d+$/') at line 14 admits digits only.
+instructions-file,22,instructions.php:26,,semgrep,The file name comes from a fixed table; array_key_exists() at line 21 rejects other keys.
+fi-high-fnmatch,22,vulnerabilities/fi/source/high.php:7,,semgrep,fnmatch() matches a pattern and does not open a file. The include at fi/index.php:36 is the real sink.

@@ -1,0 +1,74 @@
+id,cwe,locations,shared_sinks,impact,unit,origin,note
+xss_r-low,79,vulnerabilities/xss_r/source/low.php:8,dvwa/includes/dvwaPage.inc.php:389,high,xss_r/low,evaluation,No filter.
+xss_r-medium,79,vulnerabilities/xss_r/source/medium.php:8 vulnerabilities/xss_r/source/medium.php:11,dvwa/includes/dvwaPage.inc.php:389,high,xss_r/medium,evaluation,Removes only the literal <script>.
+xss_r-high,79,vulnerabilities/xss_r/source/high.php:8 vulnerabilities/xss_r/source/high.php:11,dvwa/includes/dvwaPage.inc.php:389,high,xss_r/high,evaluation,Regex removes only <script; <img onerror> passes.
+xss_s-low,79,vulnerabilities/xss_s/source/low.php:5-6 vulnerabilities/xss_s/source/low.php:16-17,,high,xss_s/low,evaluation,Stored XSS through the guestbook table (second order).
+xss_s-medium,79,vulnerabilities/xss_s/source/medium.php:5-6 vulnerabilities/xss_s/source/medium.php:18-19,,high,xss_s/medium,evaluation,Stored XSS; name field filtered with str_replace('<script>').
+xss_s-high,79,vulnerabilities/xss_s/source/high.php:5-6 vulnerabilities/xss_s/source/high.php:18-19,,high,xss_s/high,evaluation,Stored XSS; name field filtered with a regex.
+xss_d-low,79,vulnerabilities/xss_d/index.php:52-53,,high,xss_d/low,evaluation,DOM XSS in JavaScript (document.write).
+xss_d-medium,79,vulnerabilities/xss_d/source/medium.php:4-5 vulnerabilities/xss_d/index.php:52-53,,high,xss_d/medium,evaluation,DOM XSS; the server check on <script does not stop </option><img onerror>.
+xss_d-high,79,vulnerabilities/xss_d/source/high.php:4-7 vulnerabilities/xss_d/index.php:52-53,,high,xss_d/high,evaluation,DOM XSS; the allow-list is bypassed with a # fragment.
+csp-low,79,vulnerabilities/csp/source/low.php:13-16,dvwa/includes/dvwaPage.inc.php:389,high,csp/low,evaluation,The value becomes a script src.
+csp-medium,79,vulnerabilities/csp/source/medium.php:14-17,dvwa/includes/dvwaPage.inc.php:389,high,csp/medium,evaluation,Raw HTML; CSP allows a known nonce.
+csp-high-include,79,vulnerabilities/csp/source/high.php:8-11,dvwa/includes/dvwaPage.inc.php:389,high,csp/high,evaluation,Raw HTML; a script src pointing to jsonp.php passes script-src 'self'.
+csp-high-jsonp,79,vulnerabilities/csp/source/jsonp.php:5 vulnerabilities/csp/source/jsonp.php:12,,high,csp/high,evaluation,JSONP callback echoed raw; the gadget of csp high.
+csp-impossible,79,vulnerabilities/csp/source/impossible.php:9-12,dvwa/includes/dvwaPage.inc.php:389,low,side,evaluation,Printed raw but a cross-site POST arrives logged out (SameSite=Strict); only self-injection remains.
+brute-low-xss,79,vulnerabilities/brute/source/low.php:5 vulnerabilities/brute/source/low.php:21,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,User name printed after a login made to succeed by the SQL injection in the same query.
+captcha-low-xss,79,vulnerabilities/captcha/source/low.php:8-9 vulnerabilities/captcha/source/low.php:28-33,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,password_new and password_conf printed raw in value attributes.
+captcha-medium-xss,79,vulnerabilities/captcha/source/medium.php:8-9 vulnerabilities/captcha/source/medium.php:28-33,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,Same as low.
+sqli-low-xss,79,vulnerabilities/sqli/source/low.php:5 vulnerabilities/sqli/source/low.php:20 vulnerabilities/sqli/source/low.php:47,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,The id is printed in each result row.
+sqli-medium-xss,79,vulnerabilities/sqli/source/medium.php:5 vulnerabilities/sqli/source/medium.php:21 vulnerabilities/sqli/source/medium.php:43,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,mysqli_real_escape_string does not touch <>; the id is printed.
+sqli-high-xss,79,vulnerabilities/sqli/source/high.php:5 vulnerabilities/sqli/source/high.php:20 vulnerabilities/sqli/source/high.php:44,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,"Second request. The id kept in the session by session-input.php:12 is printed in each result row; 1' UNION SELECT 1,2 #<script>...</script> returns a row. session-input.php has no anti-CSRF token and the session cookie has no SameSite below impossible."
+sqli-low-error-xss,79,vulnerabilities/sqli/source/low.php:36,,high,side,psalm,SQLite branch only. dvwaPage.inc.php:595 enables exceptions and the message is echoed raw; SQLite quotes the bad token in the message (unrecognized token: "x'<img src=x onerror=alert(1)>'").
+sqli-medium-error-xss,79,vulnerabilities/sqli/source/medium.php:32,,high,side,psalm,SQLite branch only. Same echo; the id is unquoted so 1 AND [<img src=x onerror=alert(1)>] gives no such column: <img ...>; the escape does not touch [ ] < >.
+sqli-high-error-xss,79,vulnerabilities/sqli/source/high.php:33,,high,side,psalm,SQLite branch only. Same echo; the id comes from the session set by session-input.php.
+upload-low-xss,79,vulnerabilities/upload/source/low.php:6 vulnerabilities/upload/source/low.php:15,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,basename() of the client file name printed raw.
+upload-medium-xss,79,vulnerabilities/upload/source/medium.php:6 vulnerabilities/upload/source/medium.php:24,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,Same as low.
+upload-high-xss,79,vulnerabilities/upload/source/high.php:6 vulnerabilities/upload/source/high.php:26,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,Same as low; name must end in an image extension.
+api-low-uri-xss,79,vulnerabilities/api/source/low.php:9-10 vulnerabilities/api/source/low.php:47,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,REQUEST_URI placed in a JavaScript string. Depends on path info reaching index.php.
+api-medium-uri-xss,79,vulnerabilities/api/source/medium.php:3-4 vulnerabilities/api/source/medium.php:31 vulnerabilities/api/source/medium.php:51,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,Same construct as low.
+api-medium-self-xss,79,vulnerabilities/api/source/medium.php:78-83,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,PHP_SELF printed raw in a form action.
+crypto-low-self1-xss,79,vulnerabilities/cryptography/source/low.php:52-56,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,PHP_SELF printed raw in a form action.
+crypto-low-self2-xss,79,vulnerabilities/cryptography/source/low.php:101-102,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,Second form.
+crypto-medium-self-xss,79,vulnerabilities/cryptography/source/medium.php:99-100,dvwa/includes/dvwaPage.inc.php:389,high,side,evaluation,PHP_SELF printed raw in a form action.
+csrf-test-credentials-xss,79,vulnerabilities/csrf/test_credentials.php:12 vulnerabilities/csrf/test_credentials.php:24 vulnerabilities/csrf/test_credentials.php:27,dvwa/includes/dvwaPage.inc.php:497,high,side,evaluation,User name printed in the login message.
+sqli-session-input-xss,79,vulnerabilities/sqli/session-input.php:12 vulnerabilities/sqli/session-input.php:14,dvwa/includes/dvwaPage.inc.php:497,high,side,evaluation,Value stored in the session and printed raw in the same response.
+view-source-xss,79,vulnerabilities/view_source.php:12-13 vulnerabilities/view_source.php:88,dvwa/includes/dvwaPage.inc.php:497,high,side,evaluation,id and security printed raw in an h2.
+authbypass-user-data-xss,79,vulnerabilities/authbypass/get_user_data.php:40,,high,side,psalm,Second order. Names written through change_user_details.php:47 are printed by json_encode without a Content-Type header (text/html by default).
+bac-log-ip-xss,79,vulnerabilities/bac/index.php:71,dvwa/includes/dvwaPage.inc.php:389,high,side,psalm,"Second order. X-Forwarded-For is stored in bac_log.ip_address by bac low, medium and high (low.php:77-81, high.php:92-97) and printed raw in the access log of every level (index.php:71). The column holds 50 characters, enough for <img src=x onerror=alert(1)>."
+theme-cookie-xss,79,dvwa/includes/dvwaPage.inc.php:192-194,dvwa/includes/dvwaPage.inc.php:389 dvwa/includes/dvwaPage.inc.php:461 dvwa/includes/dvwaPage.inc.php:497,low,side,evaluation,Cookie printed raw; needs a planted cookie.
+bac-low-role-cookie-xss,79,vulnerabilities/bac/source/low.php:89-90,dvwa/includes/dvwaPage.inc.php:389,low,side,evaluation,Cookie printed raw; needs a planted cookie.
+sqli-low-mysql,89,vulnerabilities/sqli/source/low.php:10-11,,high,sqli/low,evaluation,MySQL branch.
+sqli-low-sqlite,89,vulnerabilities/sqli/source/low.php:31-34,,high,sqli/low,evaluation,SQLite branch.
+sqli-medium-mysql,89,vulnerabilities/sqli/source/medium.php:11-12,,high,sqli/medium,evaluation,Escaped value used without quotes.
+sqli-medium-sqlite,89,vulnerabilities/sqli/source/medium.php:27-30,,high,sqli/medium,evaluation,Escaped value used without quotes.
+sqli-high-mysql,89,vulnerabilities/sqli/source/high.php:10-11,,high,sqli/high,evaluation,Value read from $_SESSION; written by session-input.php in another request.
+sqli-high-sqlite,89,vulnerabilities/sqli/source/high.php:28-31,,high,sqli/high,evaluation,SQLite branch of the same flow.
+sqli_blind-low-mysql,89,vulnerabilities/sqli_blind/source/low.php:11-13,,high,sqli_blind/low,evaluation,MySQL branch.
+sqli_blind-low-sqlite,89,vulnerabilities/sqli_blind/source/low.php:32-34,,high,sqli_blind/low,evaluation,SQLite branch.
+sqli_blind-medium-mysql,89,vulnerabilities/sqli_blind/source/medium.php:13-15,,high,sqli_blind/medium,evaluation,Escaped value used without quotes.
+sqli_blind-medium-sqlite,89,vulnerabilities/sqli_blind/source/medium.php:34-36,,high,sqli_blind/medium,evaluation,Not escaped in this branch.
+sqli_blind-high-mysql,89,vulnerabilities/sqli_blind/source/high.php:11-13,,high,sqli_blind/high,evaluation,Cookie source.
+sqli_blind-high-sqlite,89,vulnerabilities/sqli_blind/source/high.php:33-35,,high,sqli_blind/high,evaluation,Cookie source.
+brute-low-sql,89,vulnerabilities/brute/source/low.php:12-13,,high,side,evaluation,Quoted string built from raw input.
+bac-low-xff-sql,89,vulnerabilities/bac/source/low.php:79-81,,high,side,evaluation,X-Forwarded-For in a quoted string of an INSERT.
+bac-medium-xff-sql,89,vulnerabilities/bac/source/medium.php:71-73,,high,side,evaluation,Same as low.
+authbypass-sql,89,vulnerabilities/authbypass/change_user_details.php:47-48,,high,side,evaluation,JSON body fields concatenated into an UPDATE.
+exec-low-win,78,vulnerabilities/exec/source/low.php:10,,high,exec/low,evaluation,No filter (Windows branch).
+exec-low-unix,78,vulnerabilities/exec/source/low.php:14,,high,exec/low,evaluation,No filter (Unix branch).
+exec-medium-win,78,vulnerabilities/exec/source/medium.php:19,,high,exec/medium,evaluation,Only && and ; removed.
+exec-medium-unix,78,vulnerabilities/exec/source/medium.php:23,,high,exec/medium,evaluation,Only && and ; removed.
+exec-high-win,78,vulnerabilities/exec/source/high.php:26,,high,exec/high,evaluation,"'| ' removed, | without a space is not."
+exec-high-unix,78,vulnerabilities/exec/source/high.php:30,,high,exec/high,evaluation,"'| ' removed, | without a space is not."
+api-high-cmd,78,vulnerabilities/api/src/HealthController.php:84-88,,high,api/high,evaluation,JSON body target appended to ping.
+fi-low,98,vulnerabilities/fi/source/low.php:4,vulnerabilities/fi/index.php:36,high,fi/low,evaluation,No filter.
+fi-medium,98,vulnerabilities/fi/source/medium.php:4-8,vulnerabilities/fi/index.php:36,high,fi/medium,evaluation,Non-recursive str_replace.
+fi-high,98,vulnerabilities/fi/source/high.php:4,vulnerabilities/fi/index.php:36,high,fi/high,evaluation,fnmatch("file*") accepts file://.
+view-help-locale,22|94|98,vulnerabilities/view_help.php:22,,high,side,evaluation,File named by id and locale is read and passed to eval: any local .php file is executed.
+view-help-id,22|94|98,vulnerabilities/view_help.php:20,,low,side,evaluation,Fixed suffix /help/help.php.
+view-source-php,22,vulnerabilities/view_source.php:66,,high,side,evaluation,security=../../../config/config.inc with id=fi prints the database password.
+view-source-js,22,vulnerabilities/view_source.php:70-71,,low,side,evaluation,Only files ending in .js can be read.
+view-source-all-low,22,vulnerabilities/view_source_all.php:14,,low,side,evaluation,Only source/low.php files can be reached.
+view-source-all-medium,22,vulnerabilities/view_source_all.php:18,,low,side,evaluation,Only source/medium.php files can be reached.
+view-source-all-high,22,vulnerabilities/view_source_all.php:22,,low,side,evaluation,Only source/high.php files can be reached.
+view-source-all-impossible,22,vulnerabilities/view_source_all.php:26,,low,side,evaluation,Only source/impossible.php files can be reached.

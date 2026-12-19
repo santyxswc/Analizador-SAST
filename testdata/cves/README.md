@@ -105,7 +105,7 @@ The candidates came from the GitHub Advisory Database (Composer ecosystem, CWE-7
 
 Candidates examined and discarded:
 
-* **RaspAP, CVE-2026-24788** (fix [f514f5a](https://github.com/RaspAP/raspap-webgui/commit/f514f5a12ef0c34853b5370ef55d630b499f977d)): the value goes through `$_SESSION['locale']` to `putenv()`. A session flow is second-order, and `putenv` is not a sink of the model.
+* **RaspAP, CVE-2026-24788** (fix [f514f5a](https://github.com/RaspAP/raspap-webgui/commit/f514f5a12ef0c34853b5370ef55d630b499f977d)): the value goes through `$_SESSION['locale']` to `putenv()`. The session is followed, but `putenv` is not a sink of the model.
 * **phpPgAdmin, CVE-2025-60797, CVE-2025-60798, CVE-2021-47853**: no fix commit and no fixed release.
 * **OpenSTAManager, CVE-2025-69214**: no patched version and no fix commit in the advisory.
 * **AVideo, CVE-2026-29058**: the advisory links no fix commit, and the repository is large.

@@ -190,6 +190,8 @@ The decisions that shape the analysis:
 
 Every finding on DVWA was reviewed by hand. Precision, recall and the cause of each miss are published in [docs/evaluation.md](docs/evaluation.md). For performance, the Laravel framework sources (3,212 files, about 590,000 lines) are scanned in about 3 seconds using about 680 MB on a 16-core laptop, with 0 findings.
 
+Psalm 7.44.0 and Semgrep Community Edition 1.190.0 were run on the same DVWA commit and scored against one list of 64 vulnerable locations, read by hand. Precision and recall: sink-php 84.1% and 82.8%, Psalm 53.2% and 39.1%, Semgrep CE 71.4% and 31.2%. Psalm reports five real flaws that sink-php misses, all through a database table or an exception message; Semgrep CE reports none. One scan of DVWA takes 0.08 s with sink-php, 2.7 s with Semgrep CE and 11.1 s with Psalm (median of three runs). The benchmark runs with one command, `bench/run.sh`; the tables and the reading are in [docs/evaluation.md](docs/evaluation.md#comparison-with-psalm-and-semgrep).
+
 The analyzer is also run on eight published and fixed vulnerabilities in open-source PHP projects: Pheditor, PrivateBin, YOURLS, Codiad, TorrentPier (two), MantisBT and Admidio. The flow of the advisory is reported in all 8 of the vulnerable releases. In 1 of them (MantisBT) it is reported for the wrong reason, and in 1 (Codiad) it is named after the wrong source. The fixed release is silent on that flow in 4 of 8; the other four fail because the fix is a check inside a function of the program, or because object fields and run-time variable names are not told apart. The cases were chosen among flaws the analyzer could plausibly reach, so these numbers describe flows it is meant to handle and are not an estimate of its recall. The reproductions run as tests, and the corpus lists each cause: [testdata/cves/README.md](testdata/cves/README.md).
 
 ## Limitations
@@ -217,17 +219,19 @@ Done:
 - Suppression comments, baseline, fingerprints and the GitHub Action.
 - Evaluation on DVWA.
 - SQL quoting context for escaping functions.
+- Benchmark against Psalm and Semgrep CE on DVWA and on the CVE reproductions.
 
 Next:
 
-- Benchmark against Psalm and Semgrep CE on real CVEs.
+- Benchmark against Psalm and Semgrep CE on the released source of the CVE projects.
 - A store model for second-order flows through the database.
 - Signed releases and 1.0.
 
 ## Documentation
 
 - [docs/design.md](docs/design.md): the IR and the taint analysis.
-- [docs/evaluation.md](docs/evaluation.md): results on DVWA.
+- [docs/evaluation.md](docs/evaluation.md): results on DVWA and the comparison with Psalm and Semgrep.
+- [bench/README.md](bench/README.md): the comparison benchmark, how to run it and how it scores.
 - [docs/rules.md](docs/rules.md): how to write rule files.
 - [docs/threat-model.md](docs/threat-model.md): what the tool trusts, what it does with hostile input, and what it does not protect against.
 - [testdata/cves/README.md](testdata/cves/README.md): the corpus of published vulnerabilities, with results and the cause of each miss.
