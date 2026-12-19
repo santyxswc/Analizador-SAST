@@ -590,7 +590,7 @@ func (a *analysis) keep(dst ir.Place, f fact) {
 	if !a.report || dst.Root != ir.RootVar || !a.eng.stores[dst.Name] {
 		return
 	}
-	f = f.only(labelSource, a.all)
+	f = f.sourced(a.all)
 	if len(f) == 0 {
 		return
 	}
@@ -874,7 +874,7 @@ func (a *analysis) closure(e *env, in *ir.Instr) {
 		return
 	}
 	target := a.u.file.Functions[in.Func]
-	sourced := func(f fact) fact { return f.only(labelSource, a.all) }
+	sourced := func(f fact) fact { return f.sourced(a.all) }
 	st := state{}
 	names := make([]string, 0, len(target.Captures)+1)
 	for _, c := range target.Captures {
