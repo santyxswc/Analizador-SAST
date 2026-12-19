@@ -58,6 +58,7 @@ type analysis struct {
 	kept     map[string]*kept       // request data stored in variables that outlive the request
 	texts    map[string][]*ir.Instr // what gives each variable a text, for the queries (see store.go)
 	textAt   map[*ir.Instr]textPos  // where each instruction stands
+	throwers map[string][]*ir.Instr // the queries whose failure each catch variable holds
 
 	concats map[int]*ir.Instr // temporaries built by concatenation, for include paths
 	views   map[int][]*unit   // temporaries that hold a rendered template, with the template files
@@ -1195,6 +1196,10 @@ func (a *analysis) call(e *env, in *ir.Instr) {
 	// columns it reads.
 	if rows := a.database(e, in); len(rows) > 0 && in.Dst != nil {
 		a.weakWrite(e, *in.Dst, rows)
+	}
+	// The message of the exception of a failed query quotes the query.
+	if said := a.thrown(e, in); len(said) > 0 && in.Dst != nil {
+		a.weakWrite(e, *in.Dst, said)
 	}
 }
 

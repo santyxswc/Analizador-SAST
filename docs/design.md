@@ -1264,7 +1264,32 @@ show.php:6:9: Untrusted data from `$_POST["name"]` reaches `echo` [php/reflected
 
 * **Output through parameters.** A callee does not write back to its arguments. Only the receiver is updated. Taint that a function stores in an object it receives as a parameter, or in a by-reference parameter, is lost to the caller. The exception is a function of the model with a flow to `arg[N]`.
 * **Functions do not write globals.** `global $x; $x = ...` in a function does not reach the store. Static properties are tracked inside one function and through includes, not between functions.
-* **Exceptions carry no taint.** The variable of a `catch` is clean.
+* **Exceptions carry no taint, with one exception.** The variable of a `catch` is clean. The message of the exception of a failed query is not: a database quotes in its error the part of the query it did not understand, so `$e->getMessage()` holds whatever the request put in the text of the queries of the `try` block. It counts as it was sent: escaping for a quoted literal does not make it safe to print. Only `getMessage()` on the variable of the `catch`, in the function that catches, is given this taint; the exception object, passed on or thrown again, is clean.
+
+  ```php
+  <?php
+  $q = "SELECT a FROM t WHERE id = '" . $_GET['id'] . "'";
+  try {
+      $r = $db->query($q);
+  } catch (Exception $e) {
+      echo 'Caught exception: ' . $e->getMessage();
+      exit();
+  }
+  ```
+
+  ```text
+  page.php:4:10: Untrusted data from `$_GET["id"]` reaches `->query()` [php/sql-injection]
+      $r = $db->query($q);
+        1. page.php:2  user input enters through `$_GET["id"]`
+        2. page.php:2  assigned to `$q`
+        3. page.php:4  reaches `->query()`
+  page.php:6:5: Untrusted data from `$_GET["id"]` reaches `echo` [php/reflected-xss]
+      echo 'Caught exception: ' . $e->getMessage();
+        1. page.php:4  user input enters through `$_GET["id"]`
+        2. page.php:6  reaches `echo`
+  
+  2 findings in 1 file
+  ```
 * **No second-order flows through a file.** Data read from a file is not a source, unless the model names the call that reads it. The session and the database tables whose queries are written in the code are followed ([Includes and globals](#includes-and-globals)).
 * **Dynamic includes with no constant part are not followed**, and neither is a path that ends in constant text that matches no file.
 * **Views are found by constant names only.** `view('pages.' . $page)` hands nothing to any template ([Laravel and Blade](#laravel-and-blade)).
