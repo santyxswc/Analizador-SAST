@@ -692,6 +692,7 @@ func TestTablesOutliveTheRequest(t *testing.T) {
 		{"every column", add, read("SELECT * FROM book WHERE id = 1", "echo $row['comment'];"), []string{"b.php:5 " + xss}},
 		{"a column that holds a number", add, read("SELECT age FROM book", "echo $row['age'];"), nil},
 		{"a column that holds a hash", add, read("SELECT pass FROM book", "echo $row['pass'];"), nil},
+		{"a row count is not the rows", add, read("SELECT comment FROM book", "echo mysqli_num_rows($result);"), nil},
 		{"another table", add, read("SELECT comment FROM posts", "echo $row['comment'];"), nil},
 		{"escaped when printed", add, read("SELECT comment FROM book", "echo htmlspecialchars($row['comment']);"), nil},
 		{"escaping for the query is undone by the database", add,
@@ -736,4 +737,19 @@ func TestTablesOutliveTheRequest(t *testing.T) {
 			t.Errorf("trace:\n%s\nwant it to contain:\n%s", strings.Join(got, "\n"), want)
 		}
 	})
+}
+
+func TestTraceFollowsThePathThatReachesTheSink(t *testing.T) {
+	// Two paths join: one through a sanitizer, one not. The finding exists
+	// because of the second, and the trace must not show the first.
+	src := "<?php\n$x = $_GET['a'];\nif ($c) {\n  $y = htmlspecialchars($x);\n} else {\n  $y = $x;\n}\necho $y;\n"
+	findings := analyze(t, src)
+	if len(findings) != 1 {
+		t.Fatalf("got %d findings, want 1", len(findings))
+	}
+	for _, s := range findings[0].Trace {
+		if strings.Contains(s.Message, "htmlspecialchars") {
+			t.Errorf("the trace goes through the sanitizer: line %d: %s", s.Location.Start.Line, s.Message)
+		}
+	}
 }

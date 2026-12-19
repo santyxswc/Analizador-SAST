@@ -215,3 +215,71 @@ sanitizers:
   - id: php.mysqli-stmt-execute
     function: mysqli_stmt_execute
     removes: all
+
+  # What these return is a count, a status or a message of the driver about
+  # a result or a statement, never the rows: the result of a query holds
+  # what the table holds (docs/design.md, "Database tables"), and without
+  # these entries a row count would carry it into the page.
+  - id: php.mysqli-num-rows
+    function: mysqli_num_rows
+    removes: all
+  - id: php.mysqli-num-fields
+    function: mysqli_num_fields
+    removes: all
+  - id: php.mysqli-field-count
+    function: mysqli_field_count
+    removes: all
+  - id: php.mysqli-affected-rows
+    function: mysqli_affected_rows
+    removes: all
+  - id: php.mysqli-insert-id
+    function: mysqli_insert_id
+    removes: all
+  - id: php.mysqli-errno
+    function: mysqli_errno
+    removes: all
+  - id: php.mysqli-free-result
+    function: mysqli_free_result
+    removes: all
+  - id: php.mysqli-data-seek
+    function: mysqli_data_seek
+    removes: all
+  - id: php.mysqli-stmt-num-rows
+    function: mysqli_stmt_num_rows
+    removes: all
+  - id: php.mysqli-stmt-affected-rows
+    function: mysqli_stmt_affected_rows
+    removes: all
+  - id: php.mysqli-stmt-insert-id
+    function: mysqli_stmt_insert_id
+    removes: all
+  - id: php.mysqli-stmt-errno
+    function: mysqli_stmt_errno
+    removes: all
+  - id: php.mysqli-stmt-error
+    function: mysqli_stmt_error
+    removes: all
+  - id: php.mysqli-stmt-store-result
+    function: mysqli_stmt_store_result
+    removes: all
+  - id: php.mysqli-stmt-close
+    function: mysqli_stmt_close
+    removes: all
+  - id: php.mysqli-stmt-free-result
+    function: mysqli_stmt_free_result
+    removes: all
+  - id: php.mysql-num-rows
+    function: mysql_num_rows
+    removes: all
+  - id: php.mysql-affected-rows
+    function: mysql_affected_rows
+    removes: all
+  - id: php.mysql-insert-id
+    function: mysql_insert_id
+    removes: all
+  - id: php.pg-num-rows
+    function: pg_num_rows
+    removes: all
+  - id: php.pg-affected-rows
+    function: pg_affected_rows
+    removes: all
