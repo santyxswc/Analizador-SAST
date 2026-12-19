@@ -196,7 +196,7 @@ The analyzer is also run on eight published and fixed vulnerabilities in open-so
 
 sink-php is not sound and does not claim to be. No findings does not mean the code is safe. Known gaps:
 
-- No second-order flows: data read back from a database, a session or a file is not a source.
+- No second-order flows through a database or a file: data read back from them is not a source. A value kept in `$_SESSION` by one script is followed to the scripts that read it.
 - No DOM XSS or JavaScript analysis.
 - HTML context is not tracked. SQL quoting context is read only where a string is built with `.`, `.=` or interpolation: `sprintf`, `str_replace` and `strtr` are not read, so a value escaped for a quoted string and placed by them is treated as safe. Only single and double quotes count, and SQL comments are not parsed.
 - Validation through helper variables or user-defined validators is not understood.
@@ -221,7 +221,7 @@ Done:
 Next:
 
 - Benchmark against Psalm and Semgrep CE on real CVEs.
-- A store model for second-order flows.
+- A store model for second-order flows through the database.
 - Signed releases and 1.0.
 
 ## Documentation

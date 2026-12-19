@@ -214,6 +214,11 @@ type Model struct {
 	// of them is not reached. Names are lower case.
 	NoReturn []string
 
+	// Stores names the variables that outlive a request, as $_SESSION
+	// does: what one script keeps in an element, any other script may
+	// read from it later. Names are without the dollar sign.
+	Stores []string
+
 	Templates     []Template
 	EntryPoints   []EntryPoint
 	ObjectSources []ObjectSource

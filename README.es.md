@@ -196,7 +196,7 @@ El analizador también se ejecuta sobre ocho vulnerabilidades publicadas y corre
 
 sink-php no es sólido (sound) ni pretende serlo. Cero hallazgos no significa que el código sea seguro. Vacíos conocidos:
 
-- No hay flujos de segundo orden: los datos leídos de una base de datos, una sesión o un archivo no son una fuente.
+- No hay flujos de segundo orden por una base de datos o un archivo: los datos leídos de ellos no son una fuente. Un valor que un script guarda en `$_SESSION` sí se sigue hasta los scripts que lo leen.
 - No analiza XSS en el DOM ni JavaScript.
 - No se sigue el contexto HTML. El contexto de comillas en SQL se lee solo donde una cadena se construye con `.`, `.=` o interpolación: `sprintf`, `str_replace` y `strtr` no se leen, así que un valor escapado para una cadena entre comillas y colocado por ellas se trata como seguro. Solo cuentan las comillas simples y dobles, y los comentarios SQL no se interpretan.
 - No entiende la validación hecha mediante variables auxiliares ni validadores definidos por el usuario.
@@ -221,7 +221,7 @@ Hecho:
 Siguiente:
 
 - Benchmark contra Psalm y Semgrep CE sobre CVE reales.
-- Un modelo de almacenamiento para flujos de segundo orden.
+- Un modelo de almacenamiento para flujos de segundo orden por la base de datos.
 - Releases firmados y la 1.0.
 
 ## Documentación
